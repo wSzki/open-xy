@@ -171,6 +171,20 @@ void render(Voice& voice, Shared& shared, opxy::u32 owner,
 A synth declaring [`audioTransport`](../display.md#audio-snapshots)
 takes a final `const opxy::AudioContext&` in `render`.
 
+For velocity-sensitive attacks, a synth can also define this optional callback
+in its own namespace:
+
+```cpp
+void note(Voice& voice, Shared& shared, opxy::u32 velocity);
+```
+
+The adapter calls `note` immediately before each `start`, after any `initialize`.
+Store the strike velocity (1–127) in the voice, not in shared state. Use it for
+timbre or attack. Stock already scales the rendered voice by velocity.
+For compatibility with older adapters that do not call `note`, initialize
+the voice to a suitable default. The native hook is experimental on OS 1.2.1;
+emulation does not establish hardware behavior.
+
 Storage begins zeroed; `owner` is a stable nonzero voice ID, the stock voice
 index plus one. A large voice may declare `static constexpr unsigned
 zeroed_bytes` (a multiple of 4 for word stores) to have only that leading

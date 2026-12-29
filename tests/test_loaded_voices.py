@@ -84,10 +84,10 @@ DRIVER = r'''#include "voice.cpp"
 opxy::u32 sdk_voice_ticks() { return 0; }
 int main() {
     void* handle = probe_factory(3);
-    typedef int (*Method)(void*);
+    typedef int (*Start)(void*, opxy::u32, opxy::u32);
     typedef int (*Render)(void*, opxy::i32*, const opxy::i32*);
     const void* const* table = *static_cast<const void* const* const*>(handle);
-    reinterpret_cast<Method>(const_cast<void*>(table[4]))(handle);
+    reinterpret_cast<Start>(const_cast<void*>(table[4]))(handle, 60, 127);
     opxy::i32 output[64], controls[8] = {6};
     reinterpret_cast<Render>(const_cast<void*>(table[2]))(handle, output, controls);
     std::printf("%d\n", static_cast<int>(output[0]));

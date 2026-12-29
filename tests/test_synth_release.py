@@ -22,19 +22,24 @@ WASM_CXX = os.environ.get('OPXY_TEST_PREVIEW_CXX', 'clang++')
 CORE = '''#pragma once
 #include <opxy/audio.hpp>
 namespace probe {
-struct Voice { unsigned owner, starts, releases, destroys; };
+struct Voice { opxy::u16 owner; opxy::u8 pending, strike; unsigned starts, releases, destroys; };
 struct Shared { unsigned releases, destroys, last_owner; };
 }
 '''
 ENGINE = '''#include "core.h"
 namespace probe {
-void initialize(Voice& v, Shared&, unsigned owner) { v.owner=owner; v.starts=v.releases=v.destroys=0; }
-void start(Voice& v, Shared&, unsigned) { ++v.starts; }
+void initialize(Voice& v, Shared&, unsigned owner) { v={}; v.owner=owner; }
+void start(Voice& v, Shared&, unsigned) { ++v.starts; v.strike=v.pending; v.pending=0; }
 void release(Voice& v, Shared& s, unsigned owner) { ++v.releases; ++s.releases; s.last_owner=owner; }
 void destroy(Voice& v, Shared& s, unsigned owner) { ++v.destroys; ++s.destroys; s.last_owner=owner; }
 void render(Voice& v, Shared&, unsigned, opxy::Output out, opxy::Parameters, opxy::Pitch) {
-    for (unsigned i=0;i<64;++i) out[i]=v.releases ? 100 : 1000;
+    for (unsigned i=0;i<64;++i) out[i]=v.releases ? 100 : v.strike ? v.strike << 16 : 1000;
 }
+}
+'''
+# Only the new WASM probe opts in. Summing detects duplicate hooks before a start.
+WASM_NOTE = '''namespace probe {
+void note(Voice& v, Shared&, opxy::u32 velocity) { v.pending+=velocity; }
 }
 '''
 NATIVE = r'''#include "voice.cpp"
@@ -127,10 +132,11 @@ class SynthRelease(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)
             (p/'core.h').write_text(CORE)
-            (p/'engine.cpp').write_text(ENGINE)
             source=generate_voice_preview(p,definition())
             binary=p/'engine.wasm'
-            for exports in (VOICE_EXPORTS,tuple(x for x in VOICE_EXPORTS if x!='opxy_release')):
+            legacy=tuple(x for x in VOICE_EXPORTS if x not in ('opxy_release','opxy_note'))
+            for exports in (VOICE_EXPORTS,legacy):
+                (p/'engine.cpp').write_text(ENGINE + (WASM_NOTE if 'opxy_note' in exports else ''))
                 self.run_command([WASM_CXX,*FLAGS,'-I'+str(ROOT/'sdk/include'),source,
                     ROOT/'sdk/platform/blackfin/memory.cpp','-o',binary,'-Wl,--no-entry',
                     '-Wl,-z,stack-size=16384',f'-Wl,--initial-memory={MEMORY}',f'-Wl,--max-memory={MEMORY}',

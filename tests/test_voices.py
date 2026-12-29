@@ -83,6 +83,10 @@ class SynthVoices(unittest.TestCase):
         self.run_fixture(2, (ROOT / 'tests/fixtures/synth_voice.cpp').read_text(encoding='utf-8'))
 
     @unittest.skipUnless(HOST_CXX, 'No working host C++ compiler (set OPXY_TEST_HOST_CXX)')
+    def test_velocity_follows_the_owner_through_restarts_and_waits(self):
+        self.run_fixture(1, VELOCITY_DRIVER, VELOCITY_ENGINE)
+
+    @unittest.skipUnless(HOST_CXX, 'No working host C++ compiler (set OPXY_TEST_HOST_CXX)')
     def test_the_pool_never_exceeds_stock_voice_slots_and_a_spare(self):
         # Stock sounds at most 27 notes; a capacity of 256 keeps 28 voices.
         self.run_fixture(256, '''#include "voice.cpp"
@@ -133,6 +137,76 @@ int main() { return sizeof(voices) / sizeof(voices[0]) == 2 ? 0 : 1; }
                     self.assertEqual('sdk_settles::query(' in source, sdk >= machines.IDLE_SDK)
 
 
+# The hook stages a velocity and start latches it for render. A missing, late or
+# duplicate hook, or a second initialize on a held voice, changes the trace.
+VELOCITY_ENGINE = r'''#include "core.h"
+namespace probe {
+unsigned initializations, hooks, starts;
+inline void initialize(Voice& v, Shared&, opxy::u32 owner) {
+    v.owner = owner;
+    v.notes = 0;
+    ++initializations;
+}
+inline void note(Voice& v, Shared&, opxy::u32 velocity) {
+    ++hooks;
+    v.notes = velocity;
+}
+inline void start(Voice& v, Shared&, opxy::u32 owner) {
+    ++starts;
+    v.initialized = v.owner == owner ? v.notes : 0;
+    v.notes = 0;
+}
+inline void destroy(Voice&, Shared&, opxy::u32) {}
+inline void render(Voice& v, Shared&, opxy::u32, opxy::Output out, opxy::Parameters, opxy::Pitch) {
+    for (unsigned i = 0; i < opxy::block_frames; ++i) out[i] = v.initialized << 16;
+}
+}
+'''
+VELOCITY_DRIVER = r'''#include "voice.cpp"
+opxy::u32 sdk_voice_ticks() { return 0; }
+opxy::u32 sdk_synth_title_slot(opxy::u32, opxy::u32 index) { return index; }
+void play(void* handle, opxy::u32 velocity) {
+    const void* const* table = *static_cast<const void* const* const*>(handle);
+    using Start = int (*)(void*, opxy::u32, opxy::u32);
+    reinterpret_cast<Start>(const_cast<void*>(table[4]))(handle, 60, velocity);
+}
+opxy::i32 heard(void* handle) {
+    opxy::i32 out[opxy::block_frames], controls[8] = {};
+    probe_render(handle, out, controls);
+    for (auto sample : out) if (sample != out[0]) return -1;
+    return out[0] >> 16;
+}
+int main() {
+    void* a = probe_factory(0);
+    void* b = probe_factory(1);
+    void* waiting = probe_factory(255);
+    play(a, 1);
+    if (heard(a) != 1) return 1;
+    play(a, 45);
+    if (heard(a) != 45 || probe::initializations != 1) return 2;
+    play(b, 127);
+    if (heard(b) != 127) return 3;
+    play(waiting, 100);
+    play(waiting, 40);
+    if (heard(waiting) != 0 || probe::hooks != 3) return 4;
+    // Both slots are busy. The pending velocity must survive a different onset.
+    play(b, 82);
+    if (heard(a) != -1 || heard(waiting) != 40 || heard(b) != 82) return 5;
+    void* cancelled = probe_factory(7);
+    play(cancelled, 76);
+    probe_destroy(cancelled);
+    if (heard(cancelled) != 0 || probe::hooks != 5 || probe::starts != 5) return 6;
+    probe_start(waiting);
+    if (heard(waiting) != 127) return 7;
+    play(waiting, 0);
+    if (heard(waiting) != 127) return 8;
+    play(waiting, 257);
+    if (heard(waiting) != 127 || probe::hooks != 8 || probe::starts != 8) return 9;
+    return 0;
+}
+'''
+
+
 # An engine that plays a level the driver sets and settles when the driver says.
 SETTLE_ENGINE = ENGINE.replace('extern int destroyed[257];', 'extern int destroyed[257];\nextern opxy::i32 level;\nextern bool calm;', 1).replace(
     'output[i] = static_cast<opxy::i32>(voice.owner == owner ? owner << 16 : 0);',
@@ -153,13 +227,13 @@ extern "C" bool sdk_idle_register(const void* methods, int (*settled)(void*)) {
     ask = settled;
     return true;
 }
-typedef int (*Start)(void*);
+typedef int (*Start)(void*, opxy::u32, opxy::u32);
 typedef int (*Render)(void*, opxy::i32*, const opxy::i32*);
 const opxy::i32 parameters[8] = {};
 int main() {
     void* h = probe_factory(3);
     const void* const* table = *static_cast<const void* const* const*>(h);
-    reinterpret_cast<Start>(const_cast<void*>(table[4]))(h);
+    reinterpret_cast<Start>(const_cast<void*>(table[4]))(h, 60, 127);
     opxy::i32 out[opxy::block_frames];
     if (ask) return 2;  // nothing registered before a render
     reinterpret_cast<Render>(const_cast<void*>(table[2]))(h, out, parameters);
@@ -175,7 +249,7 @@ int main() {
     reinterpret_cast<Render>(const_cast<void*>(table[2]))(h, out, parameters);
     if (!ask(h)) return 6;
     // A note again in place: its own peak, its own count.
-    reinterpret_cast<Start>(const_cast<void*>(table[4]))(h);
+    reinterpret_cast<Start>(const_cast<void*>(table[4]))(h, 60, 127);
     if (ask(h)) return 7;
     reinterpret_cast<Render>(const_cast<void*>(table[2]))(h, out, parameters);
     if (ask(h)) return 8;

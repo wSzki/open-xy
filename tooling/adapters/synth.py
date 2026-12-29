@@ -221,6 +221,8 @@ def generate_voice_preview(directory, definition, *, kind='synth'):
     values = voice_values(validate_definition(definition, kind))
     # A synth with a Shift row renders sixteen words: its eight controls, then the row.
     values['PARAMETER_COUNT'] = '2 * opxy::parameter_slots' if synth_shift(definition) else 'opxy::parameter_slots'
+    values['NOTE_CALL'] = ('sdk_voice_note::call(*voice, shared, note_velocity[voice - voices]);\n    '
+                           if kind == 'synth' else '')
     count = definition['resources'].get('modelCount', 0)
     values['DRUM_SELECT'] = (f"{values['NAMESPACE']}::drum_select(*voice, shared, owner(voice), drum_model < {count} ? drum_model : 0);\n    "
                              if kind == 'drum' else '')

@@ -21,6 +21,10 @@ typedef int (*Render)(void*, opxy::i32*, const opxy::i32*);
 void* handle[256];
 int call(unsigned index, unsigned entry) {
     const void* const* table = *static_cast<const void* const* const*>(handle[index]);
+    if (entry == 4) {
+        using Start = int (*)(void*, opxy::u32, opxy::u32);
+        return reinterpret_cast<Start>(const_cast<void*>(table[entry]))(handle[index], 60, 127);
+    }
     return reinterpret_cast<Method>(const_cast<void*>(table[entry]))(handle[index]);
 }
 // The owner a voice index renders as, 0 for silence; -1 when output changes

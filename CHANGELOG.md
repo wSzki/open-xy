@@ -1,5 +1,10 @@
 # SDK changelog
 
+## Unreleased
+
+- Synths can receive strike velocity before each note starts in the browser
+  and in statically linked firmware. See the [synth callbacks](docs/machines/synth.md).
+
 ## 0.9.2 beta
 
 - Show a machine in grayscale on the device where its grayscale design has its own display code
