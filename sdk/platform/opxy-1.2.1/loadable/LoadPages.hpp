@@ -679,6 +679,9 @@ struct PartPage {
             v.activation = activation;
         }
         opxy::draw::Input& in = display_input;
+        // Only synths use this shared page. Its extended frames are all affine.
+        opxy::draw::detail::prepareHeldPitches(
+            in, (v.record->flags & kAffine) && controls.track < opxy::platform::kTracks);
         for (u32 i = 0; i < opxy::page_controls; ++i) {
             in.parameters[i] = controls.values[i];
             in.shown[i] = controls.shown[i];
@@ -690,7 +693,7 @@ struct PartPage {
         in.pan = static_cast<opxy::i8>(controls.pan);
         in.level = static_cast<opxy::i8>(controls.level);
         in.line = static_cast<u8>(controls.line);
-        in.selected_key = 0; // a synth: the trigger fields stay zero too
+        in.selected_key = 0;
         const u32 pads = sizeof(controls.pads) / sizeof(controls.pads[0]);
         for (u32 i = 0; i < 4; ++i) {
             in.pad[i] = static_cast<opxy::i8>(i < pads ? controls.pads[i] : 0);
