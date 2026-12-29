@@ -390,8 +390,9 @@ export function createMachinePlayer({root, headingId, onClose, Audition, snapsho
         if (ticket !== revision) return;
         status.textContent = error ? 'Audio unavailable: ' + error : '';
       }, {legato});
+      polyphony.hidden = Boolean(pads || legato);
       const input = createNoteInput(audio,activity,() => { paintKeys(); frame(); },
-        {polyphonic:!pads && polyphony.getAttribute('aria-pressed') === 'true', legato, selectPad:pads && (key => {
+        {polyphonic:!polyphony.hidden && polyphony.getAttribute('aria-pressed') === 'true', legato, selectPad:pads && (key => {
           const pad = pads.select(key);
           parameters.splice(0, 8, ...pad.controls.map(kitWord));
           audio.setModel(pad.model);
@@ -399,7 +400,6 @@ export function createMachinePlayer({root, headingId, onClose, Audition, snapsho
           shown.forEach((_, position) => paintEncoder(position));
         })});
       if (pads) audio.setModel(pads.selected.model);
-      polyphony.hidden = Boolean(pads);
       const listen = (target,type,handler) => {
         target.addEventListener(type,handler);
         removers.push(() => target.removeEventListener(type,handler));
