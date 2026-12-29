@@ -1,6 +1,7 @@
-"""Opt-in release delivery: real native adapter, host ABI and browser WASM."""
-from tooling import platform_files
+"""Opt-in synth note and release delivery: real native adapter, host ABI and browser WASM."""
+from tooling import platform_files, preview_doctor
 import copy
+from functools import cache
 import os
 from pathlib import Path
 import shutil
@@ -11,14 +12,13 @@ import unittest
 
 from tooling.adapters import generate_voice, generate_voice_preview
 from tooling.definitions import validate_definition
-from tooling.preview import VOICE_EXPORTS, FLAGS, MEMORY
+from tooling.preview import SYNTH_EXPORTS, VOICE_EXPORTS, FLAGS, MEMORY, compile_preview
 from machine_fixtures import fixture
 from test_sample_services import HOST_CXX
 from tooling.language import PORTABLE_STD
 
 ROOT = Path(__file__).resolve().parents[1]
 HIDDEN = dict(creationflags=subprocess.CREATE_NO_WINDOW) if os.name == 'nt' else {}
-WASM_CXX = os.environ.get('OPXY_TEST_PREVIEW_CXX', 'clang++')
 CORE = '''#pragma once
 #include <opxy/audio.hpp>
 namespace probe {
@@ -127,21 +127,47 @@ class SynthRelease(unittest.TestCase):
                     '-I'+str(ROOT/'sdk/include'),*platform_files.FLAGS,p/(name+'.cpp'),'-o',binary])
                 self.run_command([binary])
 
-    @unittest.skipUnless(shutil.which(WASM_CXX) and shutil.which('node'),'WASM compiler and Node required')
+    @staticmethod
+    @cache
+    def wasm_compiler():
+        compiler = os.environ.get('OPXY_TEST_PREVIEW_CXX', 'clang++')
+        node = shutil.which('node')
+        if not node:
+            raise unittest.SkipTest('Node required for browser previews')
+        try:
+            preview_doctor.probe(compiler, node)
+        except ValueError as error:
+            raise unittest.SkipTest(str(error)) from error
+        return compiler
+
+    def test_kit_preview_ignores_a_function_named_note(self):
+        compiler = self.wasm_compiler()
+        kit = fixture('probekit21')
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            # The generated wrapper includes this local variant of the kit's engine.
+            (out / 'engine.cpp').write_text((kit.root / 'engine.cpp').read_text(encoding='utf-8') + '''
+namespace probekit21 {
+void note(Voice&, Shared&, opxy::u32) { __builtin_trap(); }
+}
+''', encoding='utf-8')
+            # The preview contract plays the kit, so calling the synth hook would trap.
+            compile_preview(compiler, kit.definition, out, kit.root, kind='drum')
+
     def test_wasm_noteoff_retrigger_steal_and_old_modules(self):
+        compiler = self.wasm_compiler()
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)
             (p/'core.h').write_text(CORE)
             source=generate_voice_preview(p,definition())
             binary=p/'engine.wasm'
-            legacy=tuple(x for x in VOICE_EXPORTS if x not in ('opxy_release','opxy_note'))
-            for exports in (VOICE_EXPORTS,legacy):
-                (p/'engine.cpp').write_text(ENGINE + (WASM_NOTE if 'opxy_note' in exports else ''))
-                self.run_command([WASM_CXX,*FLAGS,'-I'+str(ROOT/'sdk/include'),source,
+            legacy=tuple(x for x in VOICE_EXPORTS if x!='opxy_release')
+            for mode,exports in [('synth',SYNTH_EXPORTS),('release',VOICE_EXPORTS),('legacy',legacy)]:
+                (p/'engine.cpp').write_text(ENGINE + (WASM_NOTE if mode=='synth' else ''))
+                self.run_command([compiler,*FLAGS,'-I'+str(ROOT/'sdk/include'),source,
                     ROOT/'sdk/platform/blackfin/memory.cpp','-o',binary,'-Wl,--no-entry',
                     '-Wl,-z,stack-size=16384',f'-Wl,--initial-memory={MEMORY}',f'-Wl,--max-memory={MEMORY}',
                     *('-Wl,--export='+x for x in exports)])
-                self.run_command(['node',ROOT/'tools/check_synth_release.mjs',binary,
-                                  '1' if 'opxy_release' in exports else '0'])
+                self.run_command(['node',ROOT/'tools/check_synth_release.mjs',binary,mode])
 
 if __name__=='__main__': unittest.main()

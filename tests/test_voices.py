@@ -11,6 +11,8 @@ import unittest
 from tooling import machines
 from tooling.adapters import generate_voice
 from tooling.definitions import validate_definition
+from test_divide import blackfin_compiler
+from tooling.native import CXX_FLAGS
 from test_sample_services import HOST_CXX
 from machine_fixtures import fixture
 from tooling.language import PORTABLE_STD
@@ -19,8 +21,12 @@ ROOT = Path(__file__).resolve().parents[1]
 # A machine whose voices remember their owner and render it (scaled, so a fade shows).
 CORE = '''#pragma once
 #include <opxy/audio.hpp>
-namespace probe {
+namespace probe_state {
 struct Voice { opxy::u32 owner, notes, initialized; };
+}
+namespace probe {
+// The Voice alias adds no ADL namespace. Shared still associates probe with the call.
+using Voice = probe_state::Voice;
 struct Shared {};
 }
 '''
@@ -50,7 +56,7 @@ class SynthVoices(unittest.TestCase):
             definition['resources']['voiceCapacity'] = capacity
             validate_definition(definition, 'sample')
 
-    def run_fixture(self, capacity, source, engine=ENGINE, idle=False):
+    def run_fixture(self, capacity, source, engine=ENGINE, idle=False, compile_error=None):
         definition = copy.deepcopy(fixture('probesynth').definition)
         definition['id'] = 'probe'
         for i in range(4):
@@ -72,8 +78,13 @@ class SynthVoices(unittest.TestCase):
             hidden = dict(creationflags=subprocess.CREATE_NO_WINDOW) if os.name == 'nt' else {}
             command = [HOST_CXX, PORTABLE_STD, '-O2', '-Wall', '-Werror', '-Wno-unused-function',
                        *('-I' + str(path) for path in (ROOT / 'sdk/include', *platform_files.INCLUDES, folder)),
-                       str(folder / 'test.cpp'), '-o', str(binary)]
+                       str(folder / 'test.cpp')]
+            command += ['-fsyntax-only'] if compile_error else ['-o', str(binary)]
             result = subprocess.run(command, capture_output=True, text=True, timeout=120, **hidden)
+            if compile_error:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(compile_error, result.stderr)
+                return
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60, **hidden)
             self.assertEqual(result.returncode, 0, 'fixture step %d failed' % result.returncode)
@@ -85,6 +96,31 @@ class SynthVoices(unittest.TestCase):
     @unittest.skipUnless(HOST_CXX, 'No working host C++ compiler (set OPXY_TEST_HOST_CXX)')
     def test_velocity_follows_the_owner_through_restarts_and_waits(self):
         self.run_fixture(1, VELOCITY_DRIVER, VELOCITY_ENGINE)
+
+    @unittest.skipUnless(blackfin_compiler(), 'No Blackfin compiler (set OPXY_TEST_COMPILER)')
+    def test_blackfin_recognizes_the_same_strike_hook_as_the_host(self):
+        # Blackfin GCC 8 can silently drop an overload that the host and WASM compilers find.
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / 'core.h').write_text(CORE, encoding='utf-8')
+            source = folder / 'strike.cpp'
+            source.write_text(VELOCITY_ENGINE + '''
+#include <opxy/voice_note.hpp>
+static_assert(sdk_voice_hook::declared<probe::Voice, probe::Shared>(), "missing strike hook");
+''', encoding='utf-8')
+            result = subprocess.run([str(blackfin_compiler()), *CXX_FLAGS, '-I', str(ROOT / 'sdk/include'),
+                                     '-fsyntax-only', str(source)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(HOST_CXX, 'No working host C++ compiler (set OPXY_TEST_HOST_CXX)')
+    def test_mistyped_note_hooks_are_rejected_instead_of_ignored(self):
+        for signature in ('void note(Voice&, Shared&, opxy::u8)',
+                          'void note(Voice&, Shared&, int)',
+                          'void note(Voice&, const Shared&, opxy::u32)',
+                          'int note(Voice&, Shared&, opxy::u32)'):
+            with self.subTest(signature=signature):
+                engine = ENGINE + f'namespace probe {{ {signature}; }}\n'
+                self.run_fixture(1, '#include "voice.cpp"\n', engine, compile_error='note must be void note(')
 
     @unittest.skipUnless(HOST_CXX, 'No working host C++ compiler (set OPXY_TEST_HOST_CXX)')
     def test_the_pool_never_exceeds_stock_voice_slots_and_a_spare(self):
@@ -199,9 +235,12 @@ int main() {
     probe_start(waiting);
     if (heard(waiting) != 127) return 7;
     play(waiting, 0);
-    if (heard(waiting) != 127) return 8;
+    if (heard(waiting) != 1) return 8;
     play(waiting, 257);
     if (heard(waiting) != 127 || probe::hooks != 8 || probe::starts != 8) return 9;
+    waiting = probe_factory(255);
+    play(waiting, 2);
+    if (heard(waiting) != 2 || probe::initializations != 4 || probe::hooks != 9 || probe::starts != 9) return 10;
     return 0;
 }
 '''

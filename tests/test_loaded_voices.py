@@ -138,6 +138,17 @@ class LoadedVoices(unittest.TestCase):
         return folder / 'stub.cpp'
 
     @unittest.skipUnless(HOST_CXX, 'No working host C++ compiler (set OPXY_TEST_HOST_CXX)')
+    def test_split_audio_cannot_silently_drop_a_note_hook(self):
+        hook = 'namespace probe { void note(Voice& v, Shared&, opxy::u32 velocity) { v.notes = velocity; } }'
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            stub = self.stub(folder, probe(2), ENGINE + hook)
+            result = run([HOST_CXX, PORTABLE_STD, '-fsyntax-only',
+                          *('-I' + str(p) for p in (ROOT / 'sdk/include', *platform_files.INCLUDES, folder)), stub])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Synth note velocity requires a built-in machine', result.stderr)
+
+    @unittest.skipUnless(HOST_CXX, 'No working host C++ compiler (set OPXY_TEST_HOST_CXX)')
     def test_the_adapter_trace_runs_through_the_base_pool(self):
         # The built-in adapter's trace (steals, fades, waits, long random runs), unchanged but for
         # its parameter names, which the base takes from the descriptor, and each voice's place.

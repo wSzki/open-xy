@@ -84,13 +84,12 @@ inline void SdkVoices::render(Slot& held, opxy::u32 owner, opxy::i32* output, co
 @AUDIO_END@@IDLE_FOLLOW@    }
 }
 extern "C" {
-// Experimental stock slot 4 mapping: the third word (R2) is the note-on velocity.
+// Experimental: treat stock slot 4's third word (R2) as velocity, pending hardware confirmation.
 int @PREFIX@_start(void* self, opxy::u32 /*key*/ = 0, opxy::u32 velocity = sdk_voice_note::kFullVelocity) {
     Handle* handle = static_cast<Handle*>(self);
     if constexpr (sdk_voice_hook::declared<Voice, Shared>()) {
         // A second start while waiting replaces the pending onset before Pool::start returns.
-        handle->velocity = static_cast<opxy::u8>(
-            velocity && velocity <= sdk_voice_note::kFullVelocity ? velocity : sdk_voice_note::kFullVelocity);
+        handle->velocity = static_cast<opxy::u8>(sdk_voice_note::clampVelocity(velocity));
     }
     sdk_pool.start(handle);
     return 0;
