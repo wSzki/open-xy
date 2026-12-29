@@ -68,8 +68,12 @@ template <class V, class S> void call(V& voice, S& shared, opxy::u32 velocity = 
 {
     if constexpr (sdk_voice_hook::declared<V, S>()) {
         using Result = decltype(note(voice, shared, velocity));
+        // A by-value overload can also beat the fallback, but only changes a copy.
+        // Neither state argument may bind to a const object.
+        constexpr bool kMutableState =
+            !sdk_voice_hook::declared<const V, S>() && !sdk_voice_hook::declared<V, const S>();
         static_assert(
-            opxy::core::IsSame<Result, void>::kValue,
+            kMutableState && opxy::core::IsSame<Result, void>::kValue,
             "note must be void note(Voice&, Shared&, opxy::u32) in the machine namespace");
         note(voice, shared, velocity);
     }

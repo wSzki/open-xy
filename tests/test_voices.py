@@ -116,6 +116,9 @@ static_assert(sdk_voice_hook::declared<probe::Voice, probe::Shared>(), "missing 
     def test_mistyped_note_hooks_are_rejected_instead_of_ignored(self):
         for signature in ('void note(Voice&, Shared&, opxy::u8)',
                           'void note(Voice&, Shared&, int)',
+                          'void note(Voice, Shared&, opxy::u32)',
+                          'void note(Voice&, Shared, opxy::u32)',
+                          'void note(const Voice&, Shared&, opxy::u32)',
                           'void note(Voice&, const Shared&, opxy::u32)',
                           'int note(Voice&, Shared&, opxy::u32)'):
             with self.subTest(signature=signature):
