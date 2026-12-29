@@ -27,6 +27,33 @@ A standalone XYMod reads the project clock even during a benchmark. Use a
 built-in build to measure a synth with simulated playback. Pass an explicit
 snapshot in sound tests.
 
+### Automatic portamento and note priority
+
+A built-in synth can use one of its continuous controls for glide between
+overlapping notes. This requires an SDK build with this feature and a
+machine manifest declaring at least 1.33. Declare the control's one-based
+position in `definition.json`:
+
+```json
+"resources": {
+  "autoPortamento": 16,
+  "notePriority": 13
+}
+```
+
+This example puts glide on Shift + page 2, encoder 4. Positions 1–8
+select normal controls and 9–16 select Shift controls. At zero, pitch
+changes immediately. A detached note starts at its own pitch. In Poly,
+each overlapping note can glide without moving the notes already sounding.
+
+`notePriority` is optional. It selects a Shift enum with at least three
+choices. In Mono and Legato, the first choice plays the highest held key,
+the second plays the lowest and all others play the most recent. Releasing
+the sounding key returns to the next eligible key. Priority applies to the
+whole voice, not just one oscillator. It does not filter notes in Poly.
+The browser preview auditions a single legato voice for these synths.
+Use the built-in engine to try Poly.
+
 ### A synth's Shift row
 
 A synth may declare a **Shift row**: up to eight more controls,
@@ -170,6 +197,37 @@ void render(Voice& voice, Shared& shared, opxy::u32 owner,
 
 A synth declaring [`audioTransport`](../display.md#audio-snapshots)
 takes a final `const opxy::AudioContext&` in `render`.
+
+SDK 2.1 adds an optional strike callback for built-in synths and
+[browser previews](../preview.md#local-automation), not drum kits. If your
+synth requires it, set `"sdk": "^2.1"` in `machine.json` and build it into
+the firmware. The [split loadable format](../loadable.md#a-machines-part)
+cannot pass velocity and rejects synths that declare the callback.
+To opt in, define this free function in the machine namespace:
+
+```cpp
+void note(Voice& voice, Shared& shared, opxy::u32 velocity);
+```
+
+The adapter calls `initialize`, `note`, then `start` for a newly assigned
+voice. An in-place restart on a held voice calls `note` then `start` **without
+another `initialize`**. A note waiting for a voice gets its latest velocity
+when it starts. A note cancelled while waiting gets no callback.
+
+Store the strike in `Voice`, not `Shared`. The adapter clamps velocity to
+1–127. Callers without a velocity, including the host CPU estimate and starter
+sound tests, use 127. Shape the attack or timbre rather than scaling the
+output again: stock already applies velocity after `render`. The OS 1.2.1
+velocity source is experimental. Emulator observations do not establish the
+calling convention on hardware.
+
+Omit `note` to keep the existing lifecycle. If you also target adapters that
+never call it, set a default strike in `initialize`. Use the exact signature
+above. Argument-dependent lookup must find `note` in a namespace associated
+with the underlying `Voice` or `Shared` type. If you alias both types from
+elsewhere, a `note` defined only in the aliasing namespace is invisible.
+The compiler rejects near matches such as `const Shared&` or an `int` velocity,
+but a function with the wrong number of arguments can look like no callback.
 
 Storage begins zeroed; `owner` is a stable nonzero voice ID, the stock voice
 index plus one. A large voice may declare `static constexpr unsigned

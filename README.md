@@ -1,5 +1,12 @@
 # OP-XY SDK
 
+> **Trio fork for OS 1.2.1.** Build OneZeroOne, Wurli and Chance with
+> [the local tools](docs/build.md) and your existing `--layout`. This branch
+> combines [synth velocity](https://github.com/etcetc000/open-xy/pull/361),
+> [glide and priority](https://github.com/etcetc000/open-xy/pull/1009) and
+> the Wurli keyboard display. These changes are not in the hosted builder.
+> Back up projects and their companion files before changing firmware.
+
 Write an instrument in C++, audition it in a browser, and build it into
 firmware for an OP-XY running OS 1.2.1. The same sound and display code
 compiles to WebAssembly for previews and to Blackfin for the device.

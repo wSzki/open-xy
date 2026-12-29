@@ -1,5 +1,14 @@
 # SDK changelog
 
+## Trio fork
+
+- SDK 2.1 adds an optional [synth `note` callback](docs/machines/synth.md#lifecycle)
+  for strike velocity in browser previews and statically linked synths.
+  The OS 1.2.1 mapping has emulator evidence only, not hardware confirmation.
+- Built-in synths can assign automatic portamento to a regular or Shift control
+  and use a Shift enum to choose high, low or last-note priority in Mono and Legato.
+- Native extended synth screens can read held pitches for the Wurli keyboard.
+
 ## 0.9.3 beta
 
 - Offer Four LFOs (experimental) as a file, off by default: up to four LFOs on every instrument and Aux LFO page,

@@ -67,6 +67,21 @@ int main() {
     require(!input.held_notes && !input.note_off_serial, "Invalid track read stock memory");
     for (unsigned note = 0; note < 128; ++note) gates[7*128+note] = 1;
     sdk_display_note_activity(7, &input); require(input.held_notes == 128, "Full polyphony truncated");
+    // The same display input survives page changes. A held key must neither
+    // follow a track switch nor overwrite a drum's played-pad snapshot.
+    auto& words = input.trigger_controls;
+    detail::prepareHeldPitches(input, true);
+    sdk_display_note_activity(7, &input);
+    require(words[4] == 1 && words[0] == -1 && words[1] == -1 && words[2] == -1 && words[3] == -1,
+            "Full keyboard snapshot lost pitches");
+    detail::prepareHeldPitches(input, true);
+    sdk_display_note_activity(1, &input);
+    require(!words[0] && words[1] == (1 << 28) && !words[2] && !words[3], "Wrong pitches after track change");
+    detail::prepareHeldPitches(input, false);
+    require(!words[4] && !words[1], "Keyboard leaked into another page");
+    words[4] = 123;
+    sdk_display_note_activity(7, &input);
+    require(words[4] == 123 && !words[1], "Keyboard replaced a drum control");
 
     // Each pitch's gate and release count, for the screen's pad attribution.
     opxy::u8 held[128], released[128];

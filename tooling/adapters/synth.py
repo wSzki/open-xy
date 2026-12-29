@@ -219,8 +219,19 @@ def generate_voice_preview(directory, definition, *, kind='synth'):
     from . import DRUM_KEYS, expand
     require(kind in ('synth', 'drum'), 'Browser previews audition synths and drums')
     values = voice_values(validate_definition(definition, kind))
+    resources = definition['resources']
+    slot = resources.get('autoPortamento', 0) if kind == 'synth' else 0
+    values['AUTO_PORTAMENTO_EXPORT'] = (
+        f'opxy::u32 opxy_auto_portamento_slot() {{ return {slot}; }}\n' if slot else '')
+    priority = resources.get('notePriority') if kind == 'synth' else None
+    if priority:
+        count = len(synth_shift(definition)[priority - 9]['mapping']['labels'])
+        values['AUTO_PORTAMENTO_EXPORT'] += (
+            'opxy::u32 opxy_note_priority(const opxy::u32* parameters) { '
+            f'return ((parameters[{priority - 1}] >> 16) * {count}u) >> 15; }}\n')
     # A synth with a Shift row renders sixteen words: its eight controls, then the row.
     values['PARAMETER_COUNT'] = '2 * opxy::parameter_slots' if synth_shift(definition) else 'opxy::parameter_slots'
+    values['SYNTH'] = int(kind == 'synth')
     count = definition['resources'].get('modelCount', 0)
     values['DRUM_SELECT'] = (f"{values['NAMESPACE']}::drum_select(*voice, shared, owner(voice), drum_model < {count} ? drum_model : 0);\n    "
                              if kind == 'drum' else '')

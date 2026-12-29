@@ -78,14 +78,38 @@ struct Input {
     // when neutral, not declared, and for other machines.
     /// Selected key's two pad controls followed by send overrides.
     i8 pad[4];
-    // Played pad on a drum kit (drawing ABI 7); zero otherwise.
+    // Played pad on a drum kit (drawing ABI 7); key and model are zero otherwise.
     // Latest played drum pad; zero when unavailable. Read when note_serial changes.
     // Controls reflect the GUI snapshot and current offsets, not past step locks.
     u32 trigger_key,   ///< Most recent played pad, 53 through 76 or zero if unavailable.
         trigger_model; ///< Model resolved for the played pad.
     /// Eight controls captured for the latest played pad.
+    /// Local native extension for extended synth screens only: when [4] == 1,
+    /// [0..3] are unsigned live gate masks. MIDI pitch n is bit n % 32 of
+    /// word n / 32. A zero mask means no keys down, not missing data.
+    /// Stock SDKs and browser previews do not supply these masks.
     i32 trigger_controls[parameter_slots];
 };
+namespace detail {
+/// Four mask words followed by the availability word in trigger_controls.
+constexpr u32 kHeldPitchWords = 4;
+/// Private request, distinct from every nonnegative drum control and from a ready mask.
+constexpr i32 kRequestHeldPitches = -1;
+
+/// @brief Select the live keyboard snapshot before the GUI collects note activity.
+/// @param input Persistent non-kit input, shared across pages on the loadable host.
+/// @param enabled True only for an extended synth on an instrument track.
+static inline void prepareHeldPitches(Input& input, bool enabled)
+{
+    if (enabled) {
+        input.trigger_controls[kHeldPitchWords] = kRequestHeldPitches;
+    } else if (input.trigger_controls[kHeldPitchWords]) {
+        for (u32 i = 0; i <= kHeldPitchWords; ++i) {
+            input.trigger_controls[i] = 0;
+        }
+    }
+}
+} // namespace detail
 /// Value outside the valid held-note count range.
 const u32 notes_unavailable = 0xffffffffu;
 /// Sentinel used when stock envelope words cannot be read.
