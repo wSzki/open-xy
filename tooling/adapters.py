@@ -191,6 +191,16 @@ def generate_voice(directory, m, sweep=False, idle=False):
             if model_edit(m) else '')
         values['KIT_CONTROLS'] = kit_controls(m)
         values['AMP_DEFAULTS'] = ', '.join(f'{w:#x}' for w in kit_amp_defaults(m))
+    else:
+        # Backport 0ca6d5a9: stock requests this level once per block, after render.
+        gain = m.definition['resources'].get('outputGainDb', 0)
+        if gain:
+            level = min(round(0x03ffffff * 10 ** (gain / 20)), 0x7fffffff)
+            values.update(LEVEL_METHOD=f'reinterpret_cast<const void*>(&{m.prefix}_output_level)',
+                          LEVEL_FUNCTION=f'static opxy::i32 {m.prefix}_output_level() {{ return {level:#010x}; }}\n')
+        else:
+            values.update(LEVEL_METHOD='reinterpret_cast<const void*>(opxy::platform::kVoiceDefaultMethod)',
+                          LEVEL_FUNCTION='')
     values.update(idle_values(m, m.kind == 'drum', idle, values.get('OUTPUT_FRAMES', 'opxy::block_frames'),
                               values.get('VOICE_OF_HELD', 'slot->voice')))
     path = expand('drum_voice.cpp.in' if m.kind == 'drum' else 'voice.cpp.in', values, Path(directory) / 'voice.cpp')

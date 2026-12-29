@@ -2,6 +2,7 @@
 
 ## 2026-12-29
 
+- The trio branch supports Wurli's held-key display and native output gain alongside OneZeroOne and Chance.
 - Repeated saves no longer leave a duplicate `.oxy.new` that blocks later saves. The next save archives an unambiguous duplicate as `.oxy.old`.
 - Synths can assign automatic portamento to a continuous Shift control. This leaves a normal control free for stock modulation.
 - AUTO synths can use a Shift enum for high, low and last-note priority in Mono and Legato. Poly keeps its independent voices.

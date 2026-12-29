@@ -256,19 +256,22 @@ def validate_definition(value, kind):
     label(value['name'])
     resources = value['resources']
     options = {'sample': SAMPLE_OPTIONS, 'effect': EFFECT_OPTIONS, 'drum': DRUM_OPTIONS,
-               'synth': ('trackControl', 'stereoOutput', 'releaseCallback', 'trackStage', 'autoPortamento', 'notePriority'),
+               'synth': ('trackControl', 'stereoOutput', 'releaseCallback', 'trackStage', 'autoPortamento', 'notePriority', 'outputGainDb'),
                'player': ('display', *PLAYER_OPTIONS)}.get(kind, ())
     if kind != 'master':
         options = (*options, 'deviceIdentity')
     optional = tuple(k for k in options if isinstance(resources, dict) and k in resources)
     keys(resources, (*RESOURCES[kind], *optional), 'resources')
     require(all(type(v) is int for k, v in resources.items() if k not in ('display', 'modelGroups', 'trackControl', 'stockShift', 'padControls',
-                                                                   'tailFrames', 'trackStage')),
+                                                                   'tailFrames', 'trackStage', 'outputGainDb')),
             'Numeric resource requirements must be integers')
     if kind == 'player':
         require(resources.get('trackInstrument', 0) in (0, 1), 'trackInstrument must be 0 or 1')
     require(resources.get('deviceIdentity', 0) in (0, 1), 'deviceIdentity must be 0 or 1')
     if kind == 'synth':
+        gain = resources.get('outputGainDb', 0)
+        require(type(gain) in (int, float) and math.isfinite(gain) and 0 <= gain <= 30.1,
+                'outputGainDb must be a number from 0 to 30.1 dB')
         for flag in ('stereoOutput', 'releaseCallback'):
             require(resources.get(flag, 0) in (0, 1), flag + ' must be 0 or 1')
         if 'trackStage' in resources:

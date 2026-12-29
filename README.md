@@ -1,8 +1,10 @@
 # OP-XY SDK
 
-> **OneZeroOne build branch.** This fork supports high, low and last-note priority
-> in Mono and Legato, plus automatic glide on a Shift control. OneZeroOne uses
-> `notePriority: 13` and `autoPortamento: 16`. Use the [local build tools](docs/build.md)
+> **Trio build branch: Chance, OneZeroOne and Wurli.** This SDK adds native
+> output gain and held-key display support for the SDK 1.33 edition of Wurli.
+> It retains OneZeroOne’s note priority and automatic glide, and the companion
+> [save fix](docs/projects.md#save-failures-and-recovery-files). Machine sources
+> and firmware are separate. Use the [local build tools](docs/build.md)
 > and [this revision’s toolchain](docs/toolchain.md), not the hosted builder.
 > Tested in emu-xy with OS 1.2.1, not on hardware.
 

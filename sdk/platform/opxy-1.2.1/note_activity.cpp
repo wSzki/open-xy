@@ -25,11 +25,21 @@ extern "C" opxy::u32 sdk_note_off(opxy::u32 track, opxy::u32 note) {
 
 extern "C" void sdk_display_note_activity(opxy::u32 track, opxy::draw::Input* input) {
     using namespace opxy::platform;
+    // Extended keyboard snapshot: four 32-bit pitch masks and a ready flag.
+    auto& words = input->trigger_controls;
+    const bool capture = words[4] == -1;
+    if (capture) {
+        for (opxy::u32 i = 0; i < 4; ++i) words[i] = 0;
+        words[4] = track < kTracks ? 1 : 0;
+    }
     input->held_notes = 0;
     input->note_off_serial = track < kTracks ? releases[track] : 0;
     if (track >= kTracks) return;
-    for (opxy::u32 note = 0; note < 128; ++note)
-        if (byte(kNoteMap + track * 128 + note)) ++input->held_notes;
+    for (opxy::u32 note = 0; note < 128; ++note) {
+        if (!byte(kNoteMap + track * 128 + note)) continue;
+        ++input->held_notes;
+        if (capture) words[note / 32] |= opxy::u32(1) << (note % 32);
+    }
 }
 
 extern "C" void sdk_note_pitches(opxy::u32 track, opxy::u8* held, opxy::u8* released) {

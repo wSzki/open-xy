@@ -14,12 +14,18 @@
 
 extern "C" opxy::u32 sdk_screen_activation(opxy::u32, opxy::u32) __asm__("sdk_screen_activation");
 
+namespace wurli { struct DisplayState; }
+
 namespace opxy { namespace screen { namespace {
 // One typed GUI state, input and frame; never accessed by audio callbacks.
 binding::DisplayState extended_state;
 u32 extended_activation;
 binding::DisplayInput extended_input;
 binding::Frame extended_frame;
+
+// Only Wurli borrows the unused played-pad words for its keyboard.
+template <class State> struct HeldPitches { static const bool enabled = false; };
+template <> struct HeldPitches<::wurli::DisplayState> { static const bool enabled = true; };
 
 // A whole-screen canvas has no stock title or value leaves: the page's
 // controls as refresh_controls reads them for a synth or an effect, without
@@ -153,8 +159,11 @@ template <class Machine> struct ExtendedDrawing {
         input.elapsed = o->delta;
         input.track = controls.track;
         input.note_serial = controls.track < 8 ? note_serial(controls.track) : 0;
-        // A kit's played-pad snapshot (kit_screen.hpp); other screens' stays zero.
+        // A negative request cannot be a kit's normalized control. The note
+        // scan replaces it with availability, including on a track change.
         if (Machine::played_pad) played_pad_snapshot(controls, input.note_serial, input);
+        if (!Machine::kit && HeldPitches<binding::DisplayState>::enabled)
+            input.trigger_controls[4] = -1;
         sdk_display_note_activity(controls.track, &input);
         platform::amp_envelope(controls.track, input.amp);
         input.reduced_motion = 0;
