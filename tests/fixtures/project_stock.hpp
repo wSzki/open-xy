@@ -26,6 +26,7 @@ void* open(const char* path, const char* mode) {
     const bool output = mode[0] == 'w';
     std::string phase = name.find(".oxy.new") != std::string::npos ? "stage" :
                         name.find(".oxy.bak") != std::string::npos ? "backup" :
+                        name.find(".oxy.old") != std::string::npos ? "archive" :
                         name.find(".oxy") == std::string::npos ? "project" :
                         output ? (++publications == 1 ? "publish" : "restore") :
                         publications ? "published" : "old";
@@ -70,7 +71,12 @@ int close(void* file) {
     delete f;
     return error ? -1 : 0;
 }
-u32 remove(const char* path) { return std::remove(path) == 0; }
+u32 exists(const char* path) {
+    std::FILE* file = std::fopen(path, "rb");
+    if (file) std::fclose(file);
+    return file != nullptr;
+}
+int unlink(const char* path) { return std::remove(path) == 0 ? 0 : -1; }
 void log(u32, const char*, u32, const char* message, ...) { std::fprintf(stderr, "%s\n", message); }
 void popup(const char* message, u32, u32, u32) { std::fprintf(stderr, "%s\n", message); }
 u32 heap[] = {1, 2};
@@ -87,7 +93,8 @@ Address address(Address a) {
     case 0x8fed05bc: return reinterpret_cast<Address>(&read);
     case 0x8fed0780: return reinterpret_cast<Address>(&write);
     case 0x8fed00ae: return reinterpret_cast<Address>(&close);
-    case 0x8c040c24: return reinterpret_cast<Address>(&remove);
+    case 0x8c040c24: return reinterpret_cast<Address>(&exists);
+    case 0x8c0bd666: return reinterpret_cast<Address>(&unlink);
     case 0x8c042efc: return reinterpret_cast<Address>(&log);
     case 0x8d549168: return reinterpret_cast<Address>(&popup);
     case 0x08036aa4: return reinterpret_cast<Address>(heap);

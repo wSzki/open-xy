@@ -493,6 +493,118 @@ class FirmwareCompanion(unittest.TestCase):
         self.assertFalse(stage.exists())
         self.assertFalse(self.song.with_suffix('.oxy.bak').exists())
 
+    def test_fresh_repeated_changed_saves_leave_only_the_current_companion(self):
+        for suffix in ('.oxy', '.oxy.new', '.oxy.old', '.oxy.bak'):
+            path = self.song.with_suffix(suffix)
+            if path.exists():
+                path.unlink()
+        prior = self.song.read_bytes()
+        for env in ({'OPXY_TEST_CHANGED_PROJECT': '1'}, {}, {'OPXY_TEST_CHANGED_PROJECT': '1'}):
+            with self.subTest(env=env):
+                run = self.invoke(**env)
+                self.assertEqual(run.stderr, '')
+                saved = self.song.read_bytes()
+                self.assertNotEqual(saved, prior)
+                prior = saved
+                self.assertEqual(self.file.read_bytes(), companion(saved, SAVED, kept={'morph': b'stat\xff'}))
+                self.assertEqual(sorted(p.name for p in self.song.parent.glob('song.oxy*')), ['song.oxy'])
+
+    def test_identical_primary_and_stage_are_archived_before_the_next_changed_save(self):
+        stage, archive = self.song.with_suffix('.oxy.new'), self.song.with_suffix('.oxy.old')
+        backup = self.song.with_suffix('.oxy.bak')
+        current = canonical(self.document)
+        stale = edited(self.document, project=binding(bytes(reversed(PROJECT))))
+        for name, twin in (('current', current), ('stale', stale)):
+            for already in (False, True):
+                with self.subTest(binding=name, archived=already):
+                    self.song.write_bytes(PROJECT)
+                    self.file.write_bytes(twin)
+                    stage.write_bytes(twin)
+                    if already:
+                        archive.write_bytes(twin)
+                    elif archive.exists():
+                        archive.unlink()
+                    if backup.exists():
+                        backup.unlink()
+                    run = self.invoke(OPXY_TEST_CHANGED_PROJECT='1')
+                    self.assertEqual(run.stderr, '')
+                    changed = self.song.read_bytes()
+                    self.assertNotEqual(changed, PROJECT)
+                    self.assertNotEqual(binding(changed), binding(PROJECT))
+                    self.assertEqual(archive.read_bytes(), twin)
+                    self.assertEqual(saved_numbers(parse(self.file.read_bytes()), changed), SAVED)
+                    self.assertNotEqual(json.loads(self.file.read_bytes())['project'], json.loads(twin)['project'])
+                    self.assertFalse(stage.exists())
+                    self.assertFalse(backup.exists())
+                    expected = json.loads(companion(changed, SAVED, kept={'morph': b'stat\xff'}))
+                    if name == 'current':
+                        expected['sections']['someone.tuning'] = self.document['sections']['someone.tuning']
+                    self.assertEqual(self.file.read_bytes(), canonical(expected))
+
+    def test_archive_write_failure_keeps_the_twins_and_retries_on_the_next_save(self):
+        stage, archive = self.song.with_suffix('.oxy.new'), self.song.with_suffix('.oxy.old')
+        backup = self.song.with_suffix('.oxy.bak')
+        current = canonical(self.document)
+        stale = edited(self.document, project=binding(bytes(reversed(PROJECT))))
+        for name, twin in (('current', current), ('stale', stale)):
+            with self.subTest(binding=name):
+                self.song.write_bytes(PROJECT)
+                self.file.write_bytes(twin)
+                stage.write_bytes(twin)
+                for path in (archive, backup):
+                    if path.exists():
+                        path.unlink()
+                failed = self.invoke(OPXY_TEST_CHANGED_PROJECT='1', OPXY_TEST_PROJECT_FAILURE='archive-write')
+                self.assertIn('Project saved; companion save failed', failed.stderr)
+                failed_save = self.song.read_bytes()
+                self.assertNotEqual(failed_save, PROJECT)
+                self.assertEqual(self.file.read_bytes(), twin)
+                self.assertEqual(stage.read_bytes(), twin)
+                self.assertFalse(archive.exists())
+                self.assertFalse(backup.exists())
+                run = self.invoke()
+                self.assertEqual(run.stderr, '')
+                retried = self.song.read_bytes()
+                self.assertNotEqual(retried, failed_save)
+                self.assertEqual(archive.read_bytes(), twin)
+                self.assertFalse(stage.exists())
+                self.assertFalse(backup.exists())
+                # The first stock save advanced .xy, so neither twin still binds it.
+                self.assertEqual(self.file.read_bytes(), companion(retried, SAVED, kept={'morph': b'stat\xff'}))
+
+    def test_identical_twin_repair_is_blocked_by_a_distinct_stage_archive_or_backup(self):
+        stage, archive = self.song.with_suffix('.oxy.new'), self.song.with_suffix('.oxy.old')
+        backup = self.song.with_suffix('.oxy.bak')
+        twin = canonical(self.document)
+        stale = edited(self.document, project=binding(bytes(reversed(PROJECT))))
+        other = json.loads(twin)
+        other['sections']['someone.tuning'] = {'version': 1, 'scale': [0, 3, 7]}
+        distinct = canonical(other)
+        for name, staged, archived, backed in (
+                ('distinct stage', distinct, None, None),
+                ('conflicting archive', twin, distinct, None),
+                ('backup', twin, None, stale)):
+            with self.subTest(blocker=name):
+                self.song.write_bytes(PROJECT)
+                self.file.write_bytes(twin)
+                stage.write_bytes(staged)
+                for path, data in ((archive, archived), (backup, backed)):
+                    if data is None:
+                        if path.exists():
+                            path.unlink()
+                    else:
+                        path.write_bytes(data)
+                run = self.invoke(OPXY_TEST_CHANGED_PROJECT='1')
+                self.assertIn('Project saved; companion save failed', run.stderr)
+                self.assertNotEqual(self.song.read_bytes(), PROJECT)
+                self.assertEqual(self.file.read_bytes(), twin)
+                self.assertEqual(stage.read_bytes(), staged)
+                for path, data in ((archive, archived), (backup, backed)):
+                    if data is None:
+                        self.assertFalse(path.exists())
+                    else:
+                        self.assertEqual(path.read_bytes(), data)
+
     def test_failed_recovery_keeps_the_stage_and_retries_only_while_it_matches(self):
         prior = self.file.read_bytes()
         stage = self.song.with_suffix('.oxy.new')
@@ -524,8 +636,9 @@ class FirmwareCompanion(unittest.TestCase):
         stage = self.song.with_suffix('.oxy.new')
         match = self.file.read_bytes()
         stale = edited(self.document, project=binding(bytes(reversed(PROJECT))))
+        stale_stage = edited(self.document, project=binding(PROJECT + b'!'))
         self.file.write_bytes(stale)
-        for candidate in (stale, match + b'{}', match.ljust(LIMIT + 1)):
+        for candidate in (stale_stage, match + b'{}', match.ljust(LIMIT + 1)):
             with self.subTest(size=len(candidate)):
                 stage.write_bytes(candidate)
                 self.assertEqual(self.invoke('inspect').stdout, 'engine 45 locks -\n/0\n')

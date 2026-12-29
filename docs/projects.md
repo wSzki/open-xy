@@ -48,12 +48,18 @@ On the next save, the firmware makes the same choice **before** stock
 changes `.xy`. If it selects `.oxy.new` and stock saves successfully, it
 finishes the previous replacement and verifies the result before reusing
 `.oxy.new`. It carries the selected foreign sections into the new save.
+
+Earlier builds could leave `.oxy.new` beside an identical, valid `.oxy` after a successful save.
+If there is no `.oxy.bak`, the next successful stock save preserves the duplicate as `.oxy.old`
+before it reuses the stage. It does not apply stale metadata. A different `.oxy.old` blocks this
+repair. Keep the archive with your backup. The loader never uses it.
+
 Any other pending recovery files block companion replacement, not the
 stock project save. If stock changes the project again and recovery fails,
 the staged file may no longer match. The firmware will not rebind stale data.
 
 `Project saved; companion save failed` means the stock project save succeeded, but its companion did not.
-Keep the `.xy`, `.oxy`, `.oxy.new` and `.oxy.bak` files before attempting recovery.
+Keep the `.xy`, `.oxy`, `.oxy.new`, `.oxy.old` and `.oxy.bak` files before attempting recovery.
 The backup may describe the old project, not the newly saved `.xy`.
 Check its binding before restoring it.
 Do not delete recovery files just to retry.

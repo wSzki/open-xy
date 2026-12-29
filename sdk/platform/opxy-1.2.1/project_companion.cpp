@@ -68,7 +68,8 @@ u32 file_write(const void* data, u32 size, u32 count, File* file) {
 bool file_error(File* file) { return (*static_cast<const volatile opxy::u16*>(file) & 0x200) != 0; }
 bool file_end(File* file) { return (*static_cast<const volatile opxy::u16*>(file) & 0x300) == 0x100; }
 bool file_close(File* file) { return stock<int(File*)>(0x8fed00ae)(file) == 0; }
-bool file_remove(const char* path) { return stock<u32(const char*)>(0x8c040c24)(path) != 0; }
+// OS 1.2.1: 8c040c24 only checks existence. Stock unlink returns zero on success.
+bool file_remove(const char* path) { return stock<i32(const char*)>(0x8c0bd666)(path) == 0; }
 u32 save(void* project, const char* path) { return stock<u32(void*, const char*)>(0x8d599074)(project, path); }
 u32 deserialize(void* project, const char* path) {
     return stock<u32(void*, const char*)>(0x8d599b10)(project, path);
@@ -80,6 +81,7 @@ const u32 kChunkBytes = 4096;
 unsigned char chunk[kChunkBytes];
 char companion[kPathBytes];
 char stage_path[kPathBytes], backup_path[kPathBytes];
+char archive_path[kPathBytes];
 unsigned char read_chunk[kChunkBytes];
 char read_companion_path[kPathBytes];
 u32 crc_table[256];
@@ -429,12 +431,50 @@ bool copy_verified(const char* from, const char* to, CompanionDigest expected) {
     return file_close(out) && input_closed && written && copied == expected && matches(to, expected);
 }
 
+// Previous builds left an exact copy of the published companion at .new.
+// Compare the bytes, not just their CRC, before treating any stage as redundant.
+bool duplicate_of(const char* path, const char* original, CompanionDigest expected) {
+    File* a = file_open(path, "rb");
+    if (!a) return false;
+    File* b = file_open(original, "rb");
+    CompanionDigest digest;
+    bool identical = false;
+    if (b) {
+        for (;;) {
+            const u32 n = file_read(chunk, 1, kChunkBytes, a);
+            if (n > expected.bytes - digest.bytes || file_read(read_chunk, 1, kChunkBytes, b) != n ||
+                !same(chunk, read_chunk, n)) break;
+            digest.add(chunk, n);
+            if (n < kChunkBytes) {
+                identical = file_end(a) && file_end(b) && digest == expected;
+                break;
+            }
+        }
+        if (!file_close(b)) identical = false;
+    }
+    return file_close(a) && identical;
+}
+
+// Keep one copy even when subsequent stock saves made both bindings stale.
+// Never overwrite an unrelated archive or clear an ambiguous recovery set.
+bool archive_duplicate(CompanionDigest primary) {
+    if (!exists(archive_path)) {
+        if (!reserve(archive_path)) return false;
+        if (!copy_verified(companion, archive_path, primary)) {
+            file_remove(archive_path);
+            return false;
+        }
+    }
+    return duplicate_of(stage_path, archive_path, primary) && file_remove(stage_path);
+}
+
 // Stock's report of a save that succeeded where its companion did not.
 void notify(const char* text) { stock<void(const char*, u32, u32, u32)>(0x8d549168)(text, 1, 0, 0x3f000000u); }
 const char kPartialSave[] = "Project saved; companion save failed";
 
 struct Previous {
     bool replacing = false;
+    bool duplicate = false;
     CompanionDigest primary, staged;
 };
 
@@ -462,6 +502,7 @@ bool publish_staged(CompanionDigest staged, const Previous& previous) {
 bool update_companion(void* project, CompanionDigest binding, const Staging& foreign,
                       Previous& previous, bool recovering) {
     if (exists(backup_path)) return false;
+    if (previous.duplicate && !archive_duplicate(previous.primary)) return false;
     if (recovering && !matches(stage_path, previous.staged)) return false;
     // An open failure is not proof that the primary is absent. Prove that
     // before staging a new file which could otherwise omit its foreign data.
@@ -1297,6 +1338,14 @@ Match select_companion(const char* path, Staging& data, Acceptance& accepted, Pr
         if (!file_close(file) || data.failed) return Match::Failed;
         if (valid) {
             if (!measure(path, current)) return Match::Failed;
+            if (previous && duplicate_of(stage_path, companion, previous->primary)) {
+                if (!companion_path(path, archive_path, ".old")) return Match::Failed;
+                previous->duplicate = true;
+                if (!(current == bound)) {
+                    data.reset();
+                    return Match::None;
+                }
+            }
             if (current == bound) return Match::Primary;
         }
         data.reset();
