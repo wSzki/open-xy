@@ -242,9 +242,111 @@
     ],
     "telemetry": [
       "audioTransport"
+    ],
+    "autoPortamento": [
+      "autoPortamento"
     ]
   },
   "patches": [
+    {
+      "kind": "hook",
+      "name": "AUTO portamento: capture held overlap before audio note admission",
+      "service": "autoPortamento",
+      "address": "0x8d50e954",
+      "file_offset": "0x145bb0",
+      "length": 4,
+      "before": "00e3387a",
+      "symbol": "sdk_auto_portamento_note_on",
+      "call": true
+    },
+    {
+      "kind": "hook",
+      "name": "AUTO portamento: scope release to a held identity",
+      "service": "autoPortamento",
+      "address": "0x8d51e268",
+      "file_offset": "0x1554c4",
+      "length": 6,
+      "before": "00e80000e505",
+      "symbol": "sdk_auto_portamento_release_hook",
+      "call": false
+    },
+    {
+      "kind": "hook",
+      "name": "AUTO portamento: authorize stock same-source return for the owning synth",
+      "service": "autoPortamento",
+      "address": "0x8d51e30c",
+      "file_offset": "0x155568",
+      "length": 4,
+      "before": "010c2710",
+      "symbol": "sdk_auto_portamento_return_hook",
+      "call": true
+    },
+    {
+      "kind": "hook",
+      "name": "AUTO portamento: associate a new voice with its admission",
+      "service": "autoPortamento",
+      "address": "0x8d51a820",
+      "file_offset": "0x151a7c",
+      "length": 6,
+      "before": "00e80000e505",
+      "symbol": "sdk_auto_portamento_new",
+      "call": false
+    },
+    {
+      "kind": "hook",
+      "name": "AUTO portamento: associate a reused voice with its admission",
+      "service": "autoPortamento",
+      "address": "0x8d51ad04",
+      "file_offset": "0x151f60",
+      "length": 6,
+      "before": "00e80000e505",
+      "symbol": "sdk_auto_portamento_retrigger",
+      "call": false
+    },
+    {
+      "kind": "hook",
+      "name": "AUTO portamento: clear the track's glide and admission at repatch",
+      "service": "autoPortamento",
+      "address": "0x8d51c808",
+      "file_offset": "0x153a64",
+      "length": 6,
+      "before": "00e80000eb05",
+      "symbol": "sdk_auto_portamento_repatch",
+      "call": false
+    },
+    {
+      "kind": "hook",
+      "name": "AUTO portamento: clear the track's glide and admission at stop",
+      "service": "autoPortamento",
+      "address": "0x8d51cd8c",
+      "file_offset": "0x153fe8",
+      "length": 6,
+      "before": "00e80000eb05",
+      "symbol": "sdk_auto_portamento_stop",
+      "call": false
+    },
+    {
+      "kind": "hook",
+      "name": "AUTO portamento: stock pitch setup uses only the approved overlap and M1 amount",
+      "service": "autoPortamento",
+      "address": "0x8d51acf4",
+      "file_offset": "0x151f50",
+      "length": 4,
+      "before": "ffe3effc",
+      "symbol": "sdk_auto_portamento_setup_hook",
+      "call": true
+    },
+    {
+      "kind": "hook",
+      "name": "AUTO portamento: update signed step before the stock clamp, history and bend",
+      "service": "autoPortamento",
+      "address": "0x11a09398",
+      "file_offset": "0xca28",
+      "length": 12,
+      "before": "ffe35cff82ce05c0b9ac0000",
+      "symbol": "sdk_auto_portamento_step_hook",
+      "call": true
+    },
     {
       "kind": "heap",
       "name": "IN-MEMORY application heap 0x1400000 -> 0x1200000 (2 MiB module reservation)",

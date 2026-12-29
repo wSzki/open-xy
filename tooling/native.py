@@ -6,9 +6,11 @@ names are part of the published browser kit (its linker orders objects by name),
 so their naming scheme is fixed.
 """
 import argparse
+from contextlib import contextmanager
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -24,13 +26,16 @@ from .adapters import (kit_controls, model_edit, pad_mix, player_instrument, pla
                        generate_player_object, generate_registration, generate_registration_stock, generate_sample_voice,
                        generate_screen, generate_screen_order, generate_voice, preset_files, track_control)
 from .contributors import validate_source_boundary
-from .definitions import device_identity as declares_device_identity, extended_display, paged, synth_shift
+from .definitions import auto_portamento_slot, device_identity as declares_device_identity, extended_display, paged, synth_shift
 from .firmware import active_services, assemble, hook_instruction, hook_symbol, hook_target, patch_active
 from .formats import elf32, elf_sections, require, sha
-from .machines import FIXED_NUMBERS, by_kind, collection, layout_document, read_collection, read_layout, sample_path, tree
-from .pipeline import (NO_WINDOW, PROFILE, ROOT, add_overwrite_argument, check_patch_boundaries, child, config, document, execute,
-                       fresh_output, host_pins, host_platform,
-                       hidden_process, read, require_release_host, resolve_toolchain, save_json, tool_paths)
+from .machines import (FIXED_NUMBERS, assigned_layout, by_kind, check_layout_numbers, collection, layout_document,
+                       read_collection, read_layout, sample_path, tree)
+from .pipeline import (PROFILE, ROOT, TOOLCHAINS, add_overwrite_argument, check_patch_boundaries, child, config, document, execute,
+                       check_output, fresh_output, host_pins, host_platform, native_inputs,
+                       hidden_process, json_bytes, read, read_runtime, require_release_host, resolve_toolchain, save_json,
+                       supplemental_runtime_pin, tool_paths)
+from .release import outside_checkouts
 from .startup import LOCK_CALLS, generate as generate_startup
 
 LINKER = 'linker/opxy-1.2.1.ld'
@@ -51,7 +56,6 @@ RUNTIME_ASM, RUNTIME_CXX = 'sdk/platform/blackfin/divide.s', 'sdk/platform/black
 KERNEL_ASM = 'sdk/platform/blackfin/sample_kernel.s'
 ALLOWED_SECTIONS = {'.text', '.rodata', '.data', '.bss'}
 MAX_COMPILER_FILE = 64 << 20
-ANALYSIS = ['analysis/compile-report.json']
 # Freestanding: no C++ runtime, no static constructors, no unwind tables.
 CXX_FLAGS = ['-mcpu=bf707', '-O2', '-std=gnu++11', '-ffreestanding', '-fno-exceptions', '-fno-rtti',
              '-fno-threadsafe-statics', '-fno-use-cxa-atexit', '-fno-asynchronous-unwind-tables',
@@ -179,6 +183,19 @@ def subset(machines, chosen, chosen_extensions=None):
     return Collection(chosen, carried if chosen_extensions is None else [e for e in carried if e in chosen_extensions])
 
 
+def machine_numbers(m):
+    """The actual absolute symbols the linker must give this machine."""
+    if m.kind == 'player':
+        return {m.prefix + '_player_id': m.identity['player'], m.prefix + '_page_id': m.identity['page']}
+    if m.kind == 'effect':
+        return {m.prefix + '_fx_id': m.identity['effect'], m.prefix + '_fx_page_id': m.identity['page']}
+    numbers = {m.prefix + '_engine_id': m.identity['engine'],
+               m.prefix + '_page_id': m.sample_page if m.kind == 'sample' else m.identity['page']}
+    if m.kind == 'sample' and m.display != 'stock':
+        numbers[m.prefix + '_screen_page_id'] = m.identity['page']
+    return numbers
+
+
 def configuration(entries=None, layout=None):
     """The profile, the collection's machines numbered by the layout (a Collection,
     carrying its extensions), and their link-time IDs. Entries are
@@ -198,37 +215,19 @@ def configuration(entries=None, layout=None):
     if audio_telemetry.users(machines):
         definitions.update(TELEMETRY_DEFINITIONS)
     for m in machines:
-        if m.kind == 'player':
-            definitions[m.prefix + '_player_id'] = m.identity['player']
-            definitions[m.prefix + '_page_id'] = m.identity['page']
-        elif m.kind == 'effect':
-            definitions[m.prefix + '_fx_id'] = m.identity['effect']
-            definitions[m.prefix + '_fx_page_id'] = m.identity['page']
-        else:
-            definitions[m.prefix + '_engine_id'] = m.identity['engine']
-            definitions[m.prefix + '_page_id'] = m.sample_page if m.kind == 'sample' else m.identity['page']
-            if m.kind == 'sample' and m.display != 'stock':   # a sample engine's own screen
-                definitions[m.prefix + '_screen_page_id'] = m.identity['page']
+        definitions.update(machine_numbers(m))
     return profile, machines, definitions
 
 
 def sdk_sources():
     """The SDK's own inputs to every build, by path: profiles, linker script, headers, platform
     sources and tooling (which pins the compiler)."""
-    paths = {PROFILE, LINKER, extensions.PROFILE}
-    folders = ('sdk/include', 'sdk/platform', 'tooling')
-    # A checkout's tracked files alone, so a stray local file changes nothing (.gitattributes
-    # keeps their line endings LF); a release archive, which holds only those, is read whole.
-    tracked = None
-    if (ROOT / '.git').exists():
-        listed = subprocess.run(['git', '-C', str(ROOT), 'ls-files', '-z', '--', *folders],
-                                capture_output=True, check=False, timeout=60, creationflags=NO_WINDOW)
-        if listed.returncode == 0:
-            tracked = {name for name in listed.stdout.decode('utf-8').split(chr(0)) if name}
-    for folder in folders:
-        paths |= {name for name in (p.relative_to(ROOT).as_posix() for p in (ROOT / folder).rglob('*')
-                                    if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.md')
-                  if tracked is None or name in tracked}
+    # The compiler can see local files regardless of whether Git knows about them.
+    # In particular a new service can add its own untracked .cpp and .s units.
+    paths = {PROFILE, TOOLCHAINS, LINKER, extensions.PROFILE, 'VERSION'}
+    for folder in ('sdk/include', 'sdk/platform', 'sdk/templates/shared', 'tooling'):
+        paths.update(p.relative_to(ROOT).as_posix() for p in tree(ROOT / folder)
+                     if p.suffix not in ('.md', '.pyc') and p.name != '.DS_Store')
     return {name: sha(read(child(ROOT, name))) for name in paths}
 
 
@@ -263,13 +262,20 @@ def compiler_paths(directory):
     """Every compiler file that can influence object bytes, hash-checked first."""
     directory = Path(directory).resolve()
     pins, suffix = host_pins('compiler')
+    if host_platform() == 'darwin-arm64' and os.path.lexists(directory / runtime.ARCHIVE):
+        pins[runtime.ARCHIVE] = supplemental_runtime_pin()
+    archive = None
     result = {}
     for relative, expected in pins.items():
         path = child(directory, relative)
+        if relative == runtime.ARCHIVE:
+            require(path == directory / relative, 'The arithmetic runtime must not be a link')
+            archive = read_runtime(path, expected)
+            continue
         require(path.is_file() and path.stat().st_size <= MAX_COMPILER_FILE, f'Missing/oversized compiler file: {path}')
         require(file_hash(path) == expected, f'Compiler file hash mismatch: {relative}')
         result[relative] = path
-    return dict(cxx=result['bin/bfin-elf-g++' + suffix], runtime=result.get(runtime.ARCHIVE))
+    return dict(cxx=result['bin/bfin-elf-g++' + suffix], runtime=archive, pins=pins)
 
 
 def check_sources(machines):
@@ -309,7 +315,86 @@ def sdk_defines(machines):
     return (MODEL_EDIT_DEFINE,) if any(model_edit(m) for m in machines) else ()
 
 
-def compile_cxx(cxx, assembler, source, obj, includes=(), defines=()):
+class CompileInputs:
+    """Resolve GCC and GAS dependencies against the pre-build content inventory.
+
+    Only generated inputs belong under the fresh build directory. Keep their exact
+    hashes too, including the compiler's assembly and generated binding headers.
+    """
+    def __init__(self, directory, machines, compiler, sources):
+        self.directory = Path(directory).resolve()
+        self.resolved = {}
+        self.roots = [(m.root, f'external/{m.id}/') for m in machines]
+        self.roots.extend((e.root, f'extension:{e.id}/') for e in extensions_of(machines))
+        self.roots.append((ROOT, ''))
+        self.sources = sources
+        self.compiler = Path(compiler).resolve()
+        self.pins = host_pins('compiler')[0]
+        self.units = {}
+        self.generated = {}
+
+    def identify(self, path):
+        if path.is_relative_to(self.directory):
+            name = path.relative_to(self.directory).as_posix()
+            digest = sha(read(path))
+            require(self.generated.setdefault(name, digest) == digest, 'Generated input changed: ' + name)
+            return 'generated/' + name
+        if path.is_relative_to(self.compiler):
+            name = path.relative_to(self.compiler).as_posix()
+            require(name in self.pins, 'Unpinned compiler input: ' + name)
+            return 'compiler/' + name
+        for root, prefix in self.roots:
+            if path.is_relative_to(root):
+                name = prefix + path.relative_to(root).as_posix()
+                if name in self.sources:
+                    return name
+        raise ValueError(f'Unrecorded compile input: {path}')
+
+    def record(self, obj, source, cwd, rule):
+        # Both tools write a single make rule. A colon in a Windows drive is
+        # not followed by whitespace; spaces and # in file names are escaped.
+        parts = re.split(r':\s+', rule.replace('\\\n', ' '), maxsplit=1)
+        require(len(parts) == 2, f'Missing dependency rule for {obj}')
+        dependencies = set()
+        for token in re.findall(r'(?:\\[ \t#]|\S)+', parts[1]):
+            path = cwd / re.sub(r'\\([ \t#])', r'\1', token.replace('$$', '$'))
+            if path not in self.resolved:
+                self.resolved[path] = path.resolve()
+            dependencies.add(self.resolved[path])
+        require((cwd / source).resolve() in dependencies, f'Missing primary compile input: {source}')
+        unit = obj.relative_to(self.directory).as_posix()
+        names = {path: self.identify(path) for path in dependencies}
+        self.units[unit] = sorted(set(names.values()).union(self.units.get(unit, ())))
+        return names
+
+    def normalize_assembly(self, assembly, names):
+        """Relocate GCC's inline-asm source comments, never instructions or data.
+        Only a filename in this unit's dependency rule has a logical name."""
+        data = read(assembly)
+        if b'// ' not in data:
+            return
+
+        def annotate(match):
+            path = self.resolved.get(Path(os.fsdecode(match[2])))
+            if path not in names:
+                return match[0]
+            return match[1] + os.fsencode(names[path]) + match[3]
+
+        mapped = re.sub(rb'^(// [0-9]+ ")([^\r\n]+)(" 1\r?)$', annotate, data, flags=re.MULTILINE)
+        if mapped != data:
+            assembly.write_bytes(mapped)
+
+
+def assemble_unit(assembler, source, obj, inputs=None, *, cwd=ROOT):
+    dependency = obj.with_suffix('.d')
+    flags = ['--MD', dependency] if inputs is not None else []
+    execute([assembler, '-mcpu=bf707', '-I', ROOT, *flags, '-o', obj, source], cwd=cwd)
+    if inputs is not None:
+        inputs.record(obj, source, cwd, dependency.read_text(encoding='utf-8'))
+        dependency.unlink()
+
+
+def compile_cxx(cxx, assembler, source, obj, includes=(), defines=(), *, inputs=None):
     """cc1plus via the driver to assembly, then the pinned assembler.
 
     The driver never chooses an assembler, so object bytes depend only on the
@@ -320,10 +405,18 @@ def compile_cxx(cxx, assembler, source, obj, includes=(), defines=()):
     assembly = obj.with_suffix('.s')
     generated = Path(source).is_absolute()
     flags = [*CXX_FLAGS, *defines, *('-I' + str((ROOT / path).resolve()) for path in includes), '-fstack-usage']
-    subprocess.run([str(cxx), *flags, '-S', Path(source).name if generated else source, '-o', str(assembly)],
-                   cwd=Path(source).parent if generated else ROOT, check=True, capture_output=True, text=True,
-                   timeout=300, **hidden_process())
-    execute([assembler, '-mcpu=bf707', '-o', obj, assembly])
+    if inputs is not None:
+        flags.extend(('-MD', '-MF', '-', '-MT', 'input'))
+    cwd = Path(source).parent if generated else ROOT
+    unit = Path(source).name if generated else source
+    built = subprocess.run([str(cxx), *flags, '-S', unit, '-o', str(assembly)],
+                           cwd=cwd, check=True, capture_output=True, text=True, timeout=300, **hidden_process())
+    if inputs is not None:
+        names = inputs.record(obj, unit, cwd, built.stdout)
+        inputs.normalize_assembly(assembly, names)
+    # GAS reports GCC's .file operand alongside the assembly and .include
+    # inputs. Use GCC's working directory for the same relative paths.
+    assemble_unit(assembler, assembly, obj, inputs, cwd=cwd)
     return obj
 
 
@@ -371,10 +464,10 @@ def machine_build(profile, m):
 # the builder imports a pack machine needing it by swapping those objects in
 # (builder/core.mjs importMachinePack), as a native build of the site's collection with that
 # machine compiles them. Each define and service a pack machine may add, with the service any
-# machine needing it also uses: a site without that one refuses such a machine anyway, so its
-# kit carries nothing for it.
+# machine needing it also uses, or None for a service that can extend any site.
 VARIANT_DEFINES = {KIT_CONTROLS_DEFINE: 'drums', MODEL_EDIT_DEFINE: 'drums'}
-VARIANT_SERVICES = {'played_pad': 'drums', 'kit_controls': 'drums', 'amp_envelope': 'drums', 'track_instrument': 'players'}
+VARIANT_SERVICES = {'played_pad': 'drums', 'kit_controls': 'drums', 'amp_envelope': 'drums',
+                    'track_instrument': 'players', 'autoPortamento': None}
 # The define a build linking a service compiles its SDK units with (sdk_unit_defines: an
 # ampEnvelope kit is a kitControls one).
 SERVICE_DEFINES = {'kit_controls': KIT_CONTROLS_DEFINE, 'amp_envelope': KIT_CONTROLS_DEFINE}
@@ -387,12 +480,14 @@ DEFINE_ORDER = (KIT_CONTROLS_DEFINE, MODEL_EDIT_DEFINE, MASTER_SHARED_DEFINE)
 
 
 def carried_variants(profile, machines):
-    """What a site kit of `machines` carries variants for: the VARIANT_SERVICES and
-    VARIANT_DEFINES its build lacks while linking the service each goes with, and the
-    HEADER_SHAPES headers its machines do not include (shared_build)."""
+    """What a site kit of `machines` carries variants for: missing services and
+    defines whose dependency it links (or that have none), and the HEADER_SHAPES
+    headers its machines do not include (shared_build)."""
     build = shared_build(profile, machines)
-    carried = dict(services=[s for s in sorted(VARIANT_SERVICES)
-                             if s not in build['services'] and VARIANT_SERVICES[s] in build['services']],
+    services = profile.get('services', {})
+    carried = dict(services=[s for s, dependency in sorted(VARIANT_SERVICES.items())
+                             if s in services and s not in build['services'] and
+                             (dependency is None or dependency in build['services'])],
                    defines=[d for d in DEFINE_ORDER if d in VARIANT_DEFINES and d not in build['defines'] and
                             VARIANT_DEFINES[d] in build['services']],
                    headers=[h for h in sorted(HEADER_SHAPES) if h not in build['headers']])
@@ -520,10 +615,7 @@ def kit_variants(directory, tools, compiler, profile, machines, objects, version
     # The arithmetic runtime members their objects need beyond the kit's.
     inputs = list(objects.values()) + [e['data'] for e in entries]
     if entries and runtime.needs_runtime(inputs, definitions):
-        require(gcc['runtime'] is not None, 'This compiler profile has no authenticated arithmetic runtime')
-        archive = runtime.archive_members(read(gcc['runtime']))
-        candidates = {name: runtime.normalize_member(data) for name, data in archive.items()
-                      if name.endswith('.o') and name[:-2] in runtime.MEMBERS}
+        candidates = runtime.candidates(gcc['runtime'])
         for member in runtime.select(inputs, candidates, definitions):
             if runtime.object_name(member) not in objects:
                 entries.append(dict(name=runtime.object_name(member), owner=None, runtime=True, data=candidates[member]))
@@ -610,7 +702,7 @@ SDK_UNITS = ('divide', 'sample_kernel', 'memory', 'registration', 'registration_
              'lock_handles', 'drumline', 'drumline_hooks', 'synth_shift_hooks', 'drum_kit_controls', 'drum_amp_envelope',
              'telemetry_protocol', 'telemetry_native', 'telemetry_hooks', 'telemetry_registry', 'device_identity',
              'device_identity_hooks', 'sample_studio_host', 'sample_studio_hooks', 'sample_studio_audio', 'master_bus',
-             'track_instrument', 'track_instrument_hooks')
+             'track_instrument', 'track_instrument_hooks', 'auto_portamento', 'auto_portamento_hooks')
 # SDK units that exist only for a profile service, linked when a machine needs it.
 UNIT_SERVICES = dict.fromkeys(('sample_machines', 'sample_hooks', 'sample_callbacks', 'sample_cache',
                                'sample_cache_stock', 'sample_cache_hooks', 'sample_progress',
@@ -640,6 +732,8 @@ UNIT_SERVICES['drum_amp_envelope'] = 'amp_envelope'
 # A note player's track instrument (SDK 1.31, track_instrument.cpp): its publication, the
 # compositor hook's entry that runs it and Controls.instrument, only with a player declaring it.
 UNIT_SERVICES.update(dict.fromkeys(('track_instrument', 'track_instrument_hooks'), 'track_instrument'))
+# Automatic legato portamento (SDK 1.33): stock pitch hooks and the MachineRecord lookup.
+UNIT_SERVICES.update(dict.fromkeys(('auto_portamento', 'auto_portamento_hooks'), 'autoPortamento'))
 # Stock's mixer: three sites the per-key sends and Sample Studio's player share (mixer.cpp),
 # and the track call's own handler when no track stage takes it (mixer_hooks.s), linked for a
 # padMix kit, a drumline_page extension or a sample_studio extension.
@@ -706,7 +800,8 @@ def service_users(machines):
     'trackStage': a synth's track stage; 'kitControls': a drum kit declaring padVolume, padRandom
     or ampEnvelope, and 'ampEnvelope' one declaring ampEnvelope; 'audioTransport': a machine
     whose screen shows its own audio; 'deviceIdentity': a machine of any kind declaring
-    deviceIdentity; 'trackInstrument': a note player declaring it),
+    deviceIdentity; 'trackInstrument': a note player declaring it; 'autoPortamento':
+    a synth declaring a normal or Shift control for automatic legato portamento),
     'extension' when it links extension code (native builds link all of the collection's;
     settings extensions link none), the capabilities they declare ('master_filter',
     'drumline_page', 'sampleStudio': a sample_studio extension, which needs a sample-family
@@ -727,6 +822,7 @@ def service_users(machines):
             ['kitControls' for m in machines if kit_controls(m)] +
             ['ampEnvelope' for m in machines if kit_controls(m) & 4] +
             ['trackInstrument' for m in machines if player_instrument(m)] +
+            ['autoPortamento' for m in machines if m.kind == 'synth' and auto_portamento_slot(m.definition)] +
             ['audioTransport' for m in audio_telemetry.users(machines)] +
             ['deviceIdentity' for m in machines if declares_device_identity(m.definition)] +
             (['master_filter'] if any(e.master_processor is not None for e in extensions_of(machines)) else []) +
@@ -769,8 +865,8 @@ def memory_summary(usage, total, limit):
     padding = total - sum(size for _owner, size in shares)
     if padding > 0:
         shares.append(('alignment', padding))
-    return f'{total / 1024:.1f} of {limit / 1024:.0f} KiB: ' + ', '.join(
-        f'{owner} {size / 1024:.1f} KiB' for owner, size in shares)
+    return (f'{total / 1024:.1f} of {limit / 1024:.0f} KiB ({total}/{limit} bytes): ' +
+            ', '.join(f'{owner} {size / 1024:.1f} KiB' for owner, size in shares))
 
 
 def object_owners(machines, profile=None, runtime_members=()):
@@ -787,15 +883,11 @@ def object_services(machines, profile=None):
 
 def runtime_objects(directory, gcc, units, definitions):
     """The authenticated arithmetic runtime members the compiled units need, written beside
-    them in `directory`. The archive path is returned only after compiler_paths
-    authenticates it; integer-only builds never parse it or gain runtime objects."""
+    them in `directory`. Builds needing no helpers never parse the archive."""
     inputs = [read(Path(directory) / name) for name, _m, _step in units]
     if not runtime.needs_runtime(inputs, definitions):
         return []
-    require(gcc['runtime'] is not None, 'This compiler profile has no authenticated arithmetic runtime')
-    archive = runtime.archive_members(read(gcc['runtime']))
-    candidates = {name: runtime.normalize_member(data) for name, data in archive.items()
-                  if name.endswith('.o') and name[:-2] in runtime.MEMBERS}
+    candidates = runtime.candidates(gcc['runtime'])
     members = runtime.select(inputs, candidates, definitions)
     for member in members:
         obj = Path(directory) / runtime.object_name(member)
@@ -930,21 +1022,31 @@ def link(directory, tools, profile, definitions, machines, selected, name='modul
         if not overflow and 'Module overlaps the relocated tables' not in (error.output or ''):
             raise
         usage, limit = memory_by_owner(directory, chosen, profile, runtime_members), module_bytes(profile)
-        total = limit + int(overflow.group(1)) if overflow else sum(sum(share.values()) for share in usage.values())
+        if overflow:
+            total = limit + int(overflow.group(1))
+        else:
+            end = re.search(r'^\s*(0x[0-9a-fA-F]+)\s+__extensions_module_end\s+=',
+                            (directory / f'{name}.map').read_text(encoding='utf-8'), re.M)
+            if not end:
+                raise
+            total = int(end.group(1), 16) - profile['module_base']
         return memory_summary(usage, total, limit)
     return None
 
 
-def linked_machines(directory, tools, profile, machines, definitions, runtime_members=()):
-    """The machines the module links: all of them when they fit. Otherwise, a collection
-    holding Open-XY's own machines links those and every extension, and each other
-    machine, and each extension, must fit beside those machines alone, as the builder
-    offers each one; people choose which they install."""
+def linked_machines(directory, tools, profile, machines, definitions, runtime_members=(), *, browser_fit=False):
+    """Return the link and its full-collection overflow, if any. Only a browser
+    catalogue may analyse a smaller reference selection; it is not a deployment."""
     from .catalog import OFFICIAL
     overflow = link(directory, tools, profile, definitions, machines, machines, runtime_members=runtime_members)
     if overflow is None:
-        return machines
+        return machines, None
     core = [m for m in machines if m.id in OFFICIAL]
+    if not browser_fit:
+        requested = ', '.join(m.id for m in machines)
+        raise ValueError(f'Machines exceed the shared module memory, {overflow}. '
+                         f'No native output; omitted all requested machines: {requested}. '
+                         'Build smaller collections separately.')
     require(core and (len(core) < len(machines) or extensions_of(machines)),
             'Machines exceed the shared module memory, ' + overflow)
     for m in machines:
@@ -957,9 +1059,10 @@ def linked_machines(directory, tools, profile, machines, definitions, runtime_me
         require(beside is None, f'The {e.id} extension does not fit beside the official machines, ' + str(beside))
     for leftover in ('fit.elf', 'fit.map'):
         (directory / leftover).unlink(missing_ok=True)
-    overflow = link(directory, tools, profile, definitions, machines, core, runtime_members=runtime_members)
-    require(overflow is None, 'The official machines and the extensions exceed the shared module memory, ' + str(overflow))
-    return subset(machines, core)
+    core_overflow = link(directory, tools, profile, definitions, machines, core, runtime_members=runtime_members)
+    require(core_overflow is None, 'The official machines and the extensions exceed the shared module memory, ' +
+            str(core_overflow))
+    return subset(machines, core), overflow
 
 
 def selected_services(profile, machines):
@@ -986,12 +1089,12 @@ def adapter_source(folder, m, step, sweep, services):
 
 
 def compile_collection(directory, toolchain, compiler, profile, machines, definitions, version, profiling=True,
-                       sweep=False):
-    """Compile every machine and link those that fit (linked_machines), labelled with the
-    release version; return the module bytes, report and patched profile."""
+                       sweep=False, *, browser_fit=False):
+    """Compile and link the collection. A browser fit analysis may instead return
+    a reference link, labelled with the omitted machines and full memory cost."""
     require(type(profiling) is bool and type(sweep) is bool, 'Profiling and sweep must be booleans')
     require(profiling or not sweep, 'A control sweep needs a profiling build')
-    directory = Path(directory)
+    directory = Path(directory).resolve()
     for m in machines:
         if m.display != 'stock':
             validate_panel(m)
@@ -1000,15 +1103,13 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
     gcc = compiler_paths(compiler)
     require(sha(read(ROOT / LINKER)) == profile['linker_sha256'], 'Unreviewed memory layout')
     before = provenance(machines)
+    inputs = CompileInputs(directory, machines, compiler, before)
     # Aux takeovers are counted over the whole collection, which every selection is part of.
     check_track_controls(machines)
 
     data_services = selected_services(profile, machines)
     # The SDK units whose source a unit capability chooses (fast_helpers); none in most builds.
     chosen_sources = unit_sources(machines, profile)
-
-    def assemble_unit(source, obj):
-        execute([tools['as'], '-mcpu=bf707', '-I', ROOT, '-o', obj, source])
 
     # The SDK's units of a build with a kit declaring the drum-kit controls see
     # OPXY_KIT_CONTROLS, and of a build with a modelEdit kit OPXY_MODEL_EDIT; a machine's
@@ -1020,38 +1121,52 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
 
     def cxx(source, obj, m=None):
         unit_defines = defines if m is None else own_unit_defines(m)
-        compile_cxx(gcc['cxx'], tools['as'], source, obj, includes(m), unit_defines)
+        compile_cxx(gcc['cxx'], tools['as'], source, obj, includes(m), unit_defines, inputs=inputs)
 
     def build_unit(obj, m, step):
         folder = obj.parent
         folder.mkdir(exist_ok=True)
         if m is None:
-            return build_sdk_unit(gcc, tools, sdk_unit(folder, step), obj)
+            return build_sdk_unit(gcc, tools, sdk_unit(folder, step), obj, inputs=inputs)
         if step.startswith('source:'):
             return cxx(m.source(step.removeprefix('source:')), obj, m)
         if step.startswith('native:'):
             unit = next(u for u in m.native if u.name == step.removeprefix('native:'))
-            assemble_unit(unit.path, obj)
+            assemble_unit(tools['as'], unit.path, obj, inputs)
             return check_native_object(execute([tools['objdump'], '-h', '-t', obj]), unit, f'{m.id}/native/{unit.name}.s')
         return cxx(str(adapter_source(folder, m, step, sweep, data_services)), obj, m)
 
-    for name, m, step in plan(machines, profile):
+    units = plan(machines, profile)
+    objects = {}
+    for name, m, step in units:
         obj = directory / name
         build_unit(obj, m, step)
         # Disable string pooling so the browser linker places sections exactly as GNU ld does.
-        obj.write_bytes(normalize_object(read(obj)))
+        normalized = normalize_object(read(obj))
+        obj.write_bytes(normalized)
+        objects[name] = sha(normalized)
         require('R_BFIN_RIMM16' not in execute([tools['objdump'], '-r', obj]), 'Truncated address relocation in ' + name)
     # Before any link: one that leaves some machines out (linked_machines) can't see their clash.
-    one_definition([(owner, read(directory / name)) for name, owner in object_owners(machines, profile).items()],
+    one_definition([(m.id if m else None, read(directory / name)) for name, m, _step in units],
                    {m.id: m.name for m in machines})
     stack_usage(directory)
-    runtime_members = runtime_objects(directory, gcc, plan(machines, profile), definitions)
-    linked = linked_machines(directory, tools, profile, machines, definitions, runtime_members)
-    module, sizes, patch_profile, hooks, stack, usage = check_module(directory, tools, profile, linked, profiling,
-                                                                   runtime_members)
+    runtime_members = runtime_objects(directory, gcc, units, definitions)
+    linked, overflow = linked_machines(directory, tools, profile, machines, definitions, runtime_members,
+                                       browser_fit=browser_fit)
+    # Each trial link rewrites the selection's own assembler source. Record
+    # only the final selection, the one whose bytes are in the module.
+    inputs.units[records.OBJECT] = [inputs.identify((directory / records.OBJECT).with_suffix('.s'))]
+    for name in (records.OBJECT, *(runtime.object_name(member) for member in runtime_members)):
+        objects[name] = sha(read(directory / name))
+    module, sizes, patch_profile, hooks, stack, usage, voices = check_module(
+        directory, tools, profile, linked, profiling, runtime_members)
     require(provenance(machines) == before, 'Sources changed during compilation')
-    report = dict(schema=1, target=TARGET, status='experimental-unqualified', sources=before,
-                  host=host_platform(), tools=host_pins('tools')[0], compiler=host_pins('compiler')[0],
+    report = dict(schema=1, target=TARGET, status='browser-fit-only' if overflow else 'experimental-unqualified',
+                  sources=before, unit_inputs=inputs.units, generated=dict(sorted(inputs.generated.items())),
+                  object_sha256=objects,
+                  requested=[m.id for m in machines], extensions=[e.id for e in extensions_of(machines)],
+                  voice_capabilities=voices,
+                  host=host_platform(), tools=host_pins('tools')[0], compiler=gcc['pins'],
                   cxx_flags=[*CXX_FLAGS, *defines], profiling=profiling, benchmark_cases=benchmark.cases(linked, sweep),
                   **({'benchmark_sweep': True} if sweep else {}),
                   sizes=sizes, memory=usage, module_bytes=module_bytes(profile), audio_stack_bytes=stack,
@@ -1061,6 +1176,9 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
                   linked=[m.id for m in linked],
                   services=sorted(active_services(profile, service_users(linked))), device_operations=False,
                   hardware_tested=False, cpu_timing_measured=False)
+    if overflow:
+        report['overflow'] = overflow
+        report['omitted'] = [m.id for m in machines if m not in linked]
     if runtime_members:
         report['runtime'] = runtime_members
     if chosen_sources:
@@ -1121,11 +1239,11 @@ def sdk_unit_source(machines, defines, headers, services, version, chosen_source
     return source
 
 
-def build_sdk_unit(gcc, tools, how, obj):
+def build_sdk_unit(gcc, tools, how, obj, *, inputs=None):
     """Compile or assemble one SDK unit into `obj` as sdk_unit_source says."""
     if how[0] == 'as':
-        return execute([tools['as'], '-mcpu=bf707', '-I', ROOT, '-o', obj, ROOT / how[1]])
-    return compile_cxx(gcc['cxx'], tools['as'], how[1], obj, how[2], how[3])
+        return assemble_unit(tools['as'], ROOT / how[1], obj, inputs)
+    return compile_cxx(gcc['cxx'], tools['as'], how[1], obj, how[2], how[3], inputs=inputs)
 
 
 def control_interaction_unit(folder):
@@ -1381,6 +1499,32 @@ def audio_stack_bounds(disassembly, module, base, symbols, machines, native=None
     return bounds
 
 
+def voice_capabilities(machines, symbols, rodata, services):
+    """Read each synth's compiled callback dispatch and the last u32 of its
+    MachineRecord (auto_portamento). Neither follows from the SDK version."""
+    def constant(name, size):
+        symbol = symbols.get(name)
+        require(symbol and symbol['type'] == 1 and symbol['size'] == size, 'Invalid voice evidence: ' + name)
+        offset = symbol['value'] - rodata['address']
+        require(0 <= offset <= rodata['size'] - size, 'Voice evidence outside .rodata: ' + name)
+        return offset
+
+    result = {}
+    for m in by_kind(machines, 'synth'):
+        velocity = rodata['data'][constant(m.prefix + '_voice_velocity', 1)]
+        require(velocity in (0, 1), 'Invalid voice velocity marker: ' + m.id)
+        record = records.symbol(m)
+        # MachineRecord on Blackfin: kind, eight startup fields, twelve
+        # table pointers, five benchmark fields and the AUTO slot.
+        size = 27 * 4
+        slot, = struct.unpack_from('<I', rodata['data'], constant(record, size) + size - 4)
+        require(slot == auto_portamento_slot(m.definition), 'Linked AUTO slot differs: ' + m.id)
+        result[m.id] = dict(velocity=bool(velocity), autoPortamento=slot)
+    require(any(v['autoPortamento'] for v in result.values()) == ('autoPortamento' in services),
+            'Linked AUTO service differs from machine records')
+    return result
+
+
 def check_module(directory, tools, profile, machines, profiling=True, runtime_members=()):
     require(type(profiling) is bool, 'Profiling must be a boolean')
     elf = directory / 'module.elf'
@@ -1437,6 +1581,10 @@ def check_module(directory, tools, profile, machines, profiling=True, runtime_me
     hooks = {}
     text = allocated['.text']
     services = active_services(profile, service_users(machines))
+    for m in machines:
+        for name, expected in machine_numbers(m).items():
+            require(symbols.get(name, {}).get('value') == expected, 'Linked machine number differs: ' + name)
+    voices = voice_capabilities(machines, symbols, allocated['.rodata'], services)
     chosen = extensions.setting_edits(profile, build_settings(machines))
     for patch in patch_profile['patches']:
         fixed = fixed_after(patch, services, profiling, chosen)
@@ -1455,7 +1603,7 @@ def check_module(directory, tools, profile, machines, profiling=True, runtime_me
                     'Branch encoding mismatch')
             hooks[name] = symbol['value']
     check_patch_boundaries(patch_profile, len(profile['patches']))
-    return module, sizes, patch_profile, hooks, stack, usage
+    return module, sizes, patch_profile, hooks, stack, usage, voices
 
 
 def player_page_ids(prefix):
@@ -1765,15 +1913,44 @@ def prepare_assets(catalog, profile, machines):
     return outputs
 
 
-def linked_in(machines, report):
-    """The machines a compile report's module links, in collection order."""
-    return subset(machines, [m for m in machines if m.id in report['linked']])
+def require_complete(machines, report):
+    requested = [m.id for m in machines]
+    require(isinstance(report, dict) and report.get('requested') == report.get('linked') == requested and
+            report.get('extensions') == [e.id for e in extensions_of(machines)] and
+            report.get('status') == 'experimental-unqualified' and 'omitted' not in report,
+            f'Incomplete native deployment for: {", ".join(requested)}')
+
+
+def browser_reference(source):
+    """Only kit export uses a reference selection. Never admit one as a package."""
+    path = source / 'browser-fit.json'
+    if not path.exists():
+        return None
+    require(not any((source / name).exists() for name in ('manifest.json', 'candidate', 'verification.json')),
+            'Browser fit analysis cannot contain a native deployment')
+    fit = document(path)
+    report = document(source / 'analysis/compile-report.json')
+    require(fit.get('status') == 'browser-fit-only' and fit.get('omitted') and fit.get('linked') and
+            all(report.get(k) == fit[k] for k in ('status', 'requested', 'linked', 'omitted', 'overflow', 'profiling')) and
+            fit['linked'] == [m for m in fit['requested'] if m in fit['linked']] and
+            fit['omitted'] == [m for m in fit['requested'] if m not in fit['linked']],
+            'Browser selection differs from the fit analysis')
+    return fit
 
 
 def package_collection(package):
     """The collection a package was built from, as its manifest records it."""
-    entries = document(Path(package) / 'manifest.json').get('collection')
+    return manifest_entries(document(Path(package) / 'manifest.json'))
+
+
+def manifest_entries(manifest):
+    entries = manifest.get('collection')
     require(isinstance(entries, list) and entries, 'Invalid package collection')
+    for entry in entries:
+        require(isinstance(entry, dict) and set(entry) in ({'path'}, {'extension'}), 'Invalid package collection')
+        path = next(iter(entry.values()))
+        require(isinstance(path, str) and Path(path).is_absolute() and '..' not in Path(path).parts,
+                'Package source path must be canonical and absolute')
     return entries
 
 
@@ -1784,52 +1961,164 @@ def package_version(package):
 
 def package_layout(package):
     """The layout a package's machines were numbered from, as its manifest records it."""
-    layout = document(Path(package) / 'manifest.json').get('layout')
+    return manifest_layout(document(Path(package) / 'manifest.json'))
+
+
+def manifest_layout(manifest):
+    layout = manifest.get('layout')
     require(layout is None or isinstance(layout, dict), 'Invalid package layout')
-    return layout
+    return check_layout_numbers(layout, 'the package layout') if layout is not None else None
 
 
 def numbers_after(layout, machines):
     """Every number a layout holds once these machines are built: its own, the fixed
     numbers and the machines'."""
-    numbers = dict(layout or {})
-    numbers.update(FIXED_NUMBERS)
-    numbers.update({m.id: m.identity for m in machines})
+    numbers = assigned_layout(machines, layout, FIXED_NUMBERS)
+    require(all(numbers[m.id] == m.identity for m in machines), 'Machine assignments differ from layout')
     return numbers
 
 
-def verification(stock, catalog, package, toolchain, compiler, *, require_record=True):
+def remap_sources(entries, source_roots):
+    """Replace only explicitly named source prefixes, never search by basename."""
+    if not source_roots:
+        return entries
+    roots = [(Path(old), Path(new).resolve()) for old, new in source_roots]
+    used = set()
+    result = []
+    for entry in entries:
+        key, value = next(iter(entry.items()))
+        path = Path(value)
+        matches = [(old, new) for old, new in roots if path.is_relative_to(old)]
+        require(len(matches) <= 1, f'Ambiguous source remap for {path}')
+        if matches:
+            old, new = matches[0]
+            used.add(old)
+            path = new / path.relative_to(old)
+        result.append({key: str(path)})
+    require(len(used) == len(roots), 'Source remap does not match the package collection')
+    return result
+
+
+def package_inputs(package, manifest, source_roots):
+    """Reconstruct identities and validate incoming sources before recompiling.
+    Absolute collection paths locate sources; they are not machine identities."""
+    files = manifest.get('files')
+    require(isinstance(files, dict) and 'layout.json' in files, 'Package lacks a bound layout.json; rebuild it')
+    entries = remap_sources(manifest_entries(manifest), source_roots)
+    layout = manifest_layout(manifest)
+    profile, machines, definitions = configuration(entries, layout)
+    expected = json_bytes(layout_document(numbers_after(layout, machines)))
+    require(files['layout.json'] == sha(expected) and read(child(package, 'layout.json')) == expected,
+            'Package layout.json differs from assigned numbers')
+    stored = read(child(package, 'analysis/compile-report.json'))
+    require(files.get('analysis/compile-report.json') == sha(stored), 'Compile report hash mismatch')
+    report = json.loads(stored)
+    require_complete(machines, report)
+    require(all(manifest.get(k) == report[k] for k in ('requested', 'linked', 'extensions')),
+            'Manifest selection differs from the build')
+    # A remap must prove source identity before we compile anything from the
+    # new locations. In every case the independent report binds all sources.
+    if source_roots:
+        require(provenance(machines) == report.get('sources'), 'Package source content differs; rebuild it')
+    return profile, machines, definitions
+
+
+def analysis_hashes(report):
+    """Inputs generated during compilation and normalized objects used by the linker and browser."""
+    return {'analysis/' + name: digest for table in (report['generated'], report['object_sha256'])
+            for name, digest in table.items()}
+
+
+def deployment_manifest(entries, layout, version, report, prepared, analysis):
+    """Keep candidate/ as the sole deployment namespace in a schema-1 manifest."""
+    files = {'candidate/' + name: sha(data) for name, data in prepared.items()}
+    files.update(analysis_hashes(report))
+    files.update({'layout.json': sha(read(analysis.parent / 'layout.json')),
+                  'analysis/module.bin': report['module_sha256'], 'analysis/module.elf': report['elf_sha256'],
+                  'analysis/compile-report.json': sha(read(analysis / 'compile-report.json'))})
+    if report.get('runtime'):
+        files['runtime.LICENSE'] = sha(read(analysis.parent / 'runtime.LICENSE'))
+    return dict(schema=1, target=TARGET, version=version, collection=entries, profiling=report['profiling'],
+                requested=report['requested'], linked=report['linked'], extensions=report['extensions'],
+                **({'benchmark_sweep': True} if report.get('benchmark_sweep') else {}),
+                **({'layout': layout} if layout else {}), files=files)
+
+
+def _reference_files(directory, module, report):
+    return {'analysis/module.bin': module, 'analysis/module.elf': read(directory / 'module.elf'),
+            'analysis/compile-report.json': json_bytes(report)}
+
+
+def _check_rebuilt_files(package, expected, rebuilt, files=None):
+    # A browser reference has no deployment manifest. In either case the
+    # independent compilation, not a stored hash table, decides every byte.
+    for name, digest in rebuilt.items():
+        require((files is None or files[name] == digest) and sha(read(child(package, name))) == digest,
+                'Rebuilt input or object differs: ' + name)
+    for name, data in expected.items():
+        require((files is None or files[name] == sha(data)) and read(child(package, name)) == data,
+                'Rebuilt bytes differ: ' + name)
+
+
+def check_package_files(package, files, expected, report):
+    """Compare every deployment and analysis artifact against the independent build."""
+    rebuilt = analysis_hashes(report)
+    require(set(files) == set(expected) | set(rebuilt) | {'layout.json'}, 'Unexpected manifest file set')
+    _check_rebuilt_files(package, expected, rebuilt, files)
+    actual = {p.relative_to(package).as_posix() for p in (package / 'candidate').rglob('*') if p.is_file()}
+    require(actual == {p for p in expected if p.startswith('candidate/')}, 'Unexpected deployment file')
+
+
+def _verify_browser_fit(source, stock, toolchain, compiler, entries, layout, version, profiling, sweep, digest):
+    """Rebuild the whole catalogue. A separate build of only the reference
+    selection would miss omitted objects and can even use different SDK units."""
+    profile, machines, definitions = configuration(entries, layout)
+    with tempfile.TemporaryDirectory(prefix='opxy-verify-fit-') as temporary:
+        temporary = Path(temporary)
+        module, report, patches = compile_collection(temporary, toolchain, compiler, profile, machines,
+                                                     definitions, version, profiling, sweep, browser_fit=True)
+        require(report['status'] == 'browser-fit-only' and report.get('omitted') and
+                report['requested'] == [m.id for m in machines] and report['profiling'] is profiling,
+                'Rebuilt browser selection differs')
+        expected = _reference_files(temporary, module, report)
+        expected['layout.json'] = json_bytes(layout_document(numbers_after(layout, machines)))
+        _check_rebuilt_files(source, expected, analysis_hashes(report))
+        require(sha(assemble(stock, module, patches, profile, len(profile['patches']),
+                             set(report['services']), profiling)) == digest, 'Rebuilt browser reference image differs')
+    return dict(status=report['status'], version=version, collection=entries, profiling=profiling,
+                requested=report['requested'], linked=report['linked'], omitted=report['omitted'],
+                overflow=report['overflow'], os_sha256=digest, layout_sha256=sha(expected['layout.json']),
+                compile_report_sha256=sha(expected['analysis/compile-report.json']), fresh_source_rebuild_matches=True)
+
+
+def verification(stock, catalog, package, toolchain, compiler, *, require_record=True, source_roots=()):
     manifest = document(package / 'manifest.json')
-    require(manifest.get('schema') == 1 and manifest.get('target') == TARGET, 'Unexpected manifest')
+    require(type(manifest.get('schema')) is int and manifest['schema'] == 1 and manifest.get('target') == TARGET,
+            'Unexpected manifest')
     profiling = manifest.get('profiling')
     require(type(profiling) is bool, 'Manifest profiling must be a boolean')
     sweep = manifest.get('benchmark_sweep', False)
     require(sweep is True or 'benchmark_sweep' not in manifest, 'Manifest benchmark_sweep must be true when present')
-    profile, machines, definitions = configuration(package_collection(package), package_layout(package))
+    profile, machines, definitions = package_inputs(package, manifest, source_roots)
     with tempfile.TemporaryDirectory(prefix='opxy-verify-') as temporary:
         temporary = Path(temporary)
         module, report, patch_profile = compile_collection(temporary, toolchain, compiler, profile, machines,
-                                                           definitions, package_version(package), profiling, sweep)
+                                                           definitions, startup_label.checked(manifest['version']),
+                                                           profiling, sweep)
         require(report['profiling'] is profiling, 'Compile profiling differs from manifest')
-        expected_assets = prepare_assets(catalog, profile, linked_in(machines, report))
+        require_complete(machines, report)
+        expected_assets = prepare_assets(catalog, profile, machines)
         expected_assets['os.ldr'] = assemble(stock, module, patch_profile, profile, len(profile['patches']),
                                                set(report['services']), profiling)
         expected = {'candidate/' + name: data for name, data in expected_assets.items()}
         if report.get('runtime'):
             expected['runtime.LICENSE'] = read(ROOT / 'sdk/platform/blackfin/runtime.LICENSE')
-        expected['analysis/module.bin'] = module
-        expected['analysis/module.elf'] = read(temporary / 'module.elf')
-        require(document(package / 'analysis/compile-report.json') == report, 'Compile provenance differs from fresh build')
-        require(set(manifest.get('files', {})) == set(expected) | set(ANALYSIS), 'Unexpected manifest file set')
-        for name, data in expected.items():
-            require(read(child(package, name)) == data, 'Rebuilt bytes differ: ' + name)
-        for name, digest in manifest['files'].items():
-            require(sha(read(child(package, name))) == digest, 'Package hash mismatch: ' + name)
-        actual = {p.relative_to(package).as_posix() for p in (package / 'candidate').rglob('*') if p.is_file()}
-        require(actual == {p for p in expected if p.startswith('candidate/')}, 'Unexpected deployment file')
+        expected.update(_reference_files(temporary, module, report))
+        check_package_files(package, manifest['files'], expected, report)
     result = dict(target=TARGET, status='experimental-unqualified', os_sha256=sha(expected_assets['os.ldr']),
-                  machines=[m.source() for m in machines],
-                  linked=report['linked'],
+                  machines=report['requested'], linked=report['linked'], extensions=report['extensions'],
+                  voice_capabilities=report['voice_capabilities'], layout_sha256=manifest['files']['layout.json'],
+                  compile_report_sha256=manifest['files']['analysis/compile-report.json'],
                   fresh_source_rebuild_matches=True, original_entry_preserved=True,
                   profiling=profiling,
                   exact_edits=sum(patch_active(p, set(report['services']), profiling) for p in profile['patches']),
@@ -1837,50 +2126,86 @@ def verification(stock, catalog, package, toolchain, compiler, *, require_record
                   sizes=report['sizes'], device_operations=False, hardware_tested=False, cpu_timing_measured=False,
                   brick_risk_eliminated=False)
     if require_record:
-        require(document(package / 'verification.json') == result, 'Verification record differs from recomputed result')
+        require(read(package / 'verification.json') == json_bytes(result),
+                'Verification record differs from recomputed result')
     return result
 
 
+def collection_inputs(machines, overwrite):
+    """Settings-only extensions are inputs even when they link no object."""
+    roots = [*(m.root for m in machines), *(e.root for e in extensions_of(machines))]
+    if overwrite:
+        # A linked source can live outside the tree whose manifest selected it.
+        roots.extend(p for m in machines for p in tree(m.root) if p.is_symlink())
+        roots.extend(p for e in extensions_of(machines) for p in e.sources().values() if p.is_symlink())
+    return roots
+
+
+@contextmanager
+def _build_output(out, overwrite, keep, tools):
+    # Authenticate the tools, then recheck the inputs at the actual wipe.
+    tool_paths(tools[0])
+    compiler_paths(tools[1])
+    output = fresh_output(out, overwrite, keep)
+    created = output.stat()
+    try:
+        yield output
+    except (ValueError, OSError, KeyError, ET.ParseError, subprocess.SubprocessError):
+        # A failed preflight owns nothing. A failed build owns this directory
+        # only while the same name still refers to the directory it created.
+        if output.exists() and os.path.samestat(created, output.lstat()):
+            shutil.rmtree(output)
+        raise
+
+
 def build(out, toolchain, compiler, stock_os, stock_content, entries=None, layout=None, profiling=True, sweep=False,
-          overwrite=False):
+          overwrite=False, *, keep=(), browser_fit=False):
     """A firmware package. Its machines take their numbers from `layout` (by machine ID);
     the package's layout.json is that layout after this build, for the next one. Only a
     package for hardware profiling sweeps synth controls: `sdk.py build` turns it on with
     profiling; release kits leave it off, so their sweep tables are empty and their voices
-    never check the sweep override."""
+    never check the sweep override. Only kit export requests browser_fit: an
+    overflow then leaves a reference analysis, never an installable package."""
     require(type(profiling) is bool, 'Profiling must be a boolean')
     entries = [] if entries is None else entries
     profile, machines, definitions = configuration(entries, layout)
-    require(not any(m.contains(out) for m in machines), 'Keep build output outside every machine folder')
+    toolchain, compiler = resolve_toolchain(toolchain, compiler)
+    inputs = [*keep, *collection_inputs(machines, overwrite), *native_inputs(toolchain, compiler, stock_os, stock_content)]
+    check_output(out, inputs)
+    require(outside_checkouts(out), 'Keep firmware output outside every checkout')
     stock = read(stock_os)
     require(sha(stock) == profile['stock_sha256'], 'Stock OS hash mismatch')
     catalog = read(Path(stock_content) / 'op1_factory.json')
     require(sha(catalog) == profile['stock_catalog_sha256'], 'Stock catalog hash mismatch')
-    output = fresh_output(out, overwrite, [toolchain, compiler, stock_os, stock_content, *(m.root for m in machines)])
-    analysis = output / 'analysis'
-    analysis.mkdir()
-    version = startup_label.release_version()
-    module, report, patch_profile = compile_collection(analysis, toolchain, compiler, profile, machines,
-                                                       definitions, version, profiling, sweep)
-    prepared = prepare_assets(catalog, profile, linked_in(machines, report))
-    prepared['os.ldr'] = assemble(stock, module, patch_profile, profile, len(profile['patches']),
-                                  set(report['services']), profiling)
-    for name, data in prepared.items():
-        path = child(output / 'candidate', name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-    tracked = ['candidate/' + name for name in prepared] + ['analysis/module.bin', 'analysis/module.elf'] + ANALYSIS
-    if report.get('runtime'):
-        (output / 'runtime.LICENSE').write_bytes(read(ROOT / 'sdk/platform/blackfin/runtime.LICENSE'))
-        tracked.append('runtime.LICENSE')
-    save_json(output / 'manifest.json', dict(schema=1, target=TARGET, version=version, collection=entries, profiling=profiling,
-                                             **({'benchmark_sweep': True} if sweep else {}),
-                                             **({'layout': layout} if layout else {}),
-                                             files={name: sha(read(output / name)) for name in tracked}))
-    save_json(output / 'layout.json', layout_document(numbers_after(layout, machines)))
-    result = verification(stock, catalog, output, toolchain, compiler, require_record=False)
-    save_json(output / 'verification.json', result)
-    return output, result
+    with _build_output(out, overwrite, inputs, (toolchain, compiler)) as output:
+        analysis = output / 'analysis'
+        analysis.mkdir()
+        version = startup_label.release_version()
+        module, report, patch_profile = compile_collection(analysis, toolchain, compiler, profile, machines,
+                                                           definitions, version, profiling, sweep, browser_fit=browser_fit)
+        # A browser reference still uses the entire collection's assignments.
+        save_json(output / 'layout.json', layout_document(numbers_after(layout, machines)))
+        if browser_fit and report.get('omitted'):
+            digest = sha(assemble(stock, module, patch_profile, profile, len(profile['patches']),
+                                  set(report['services']), profiling))
+            fit = _verify_browser_fit(output, stock, toolchain, compiler, entries, layout, version,
+                                      profiling, sweep, digest)
+            save_json(output / 'browser-fit.json', fit)
+            return output, fit
+        require_complete(machines, report)
+        prepared = prepare_assets(catalog, profile, machines)
+        prepared['os.ldr'] = assemble(stock, module, patch_profile, profile, len(profile['patches']),
+                                      set(report['services']), profiling)
+        for name, data in prepared.items():
+            path = child(output / 'candidate', name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        if report.get('runtime'):
+            (output / 'runtime.LICENSE').write_bytes(read(ROOT / 'sdk/platform/blackfin/runtime.LICENSE'))
+        save_json(output / 'manifest.json', deployment_manifest(entries, layout, version, report, prepared, analysis))
+        result = verification(stock, catalog, output, toolchain, compiler, require_record=False)
+        save_json(output / 'verification.json', result)
+        return output, result
 
 
 def add_collection_arguments(parser):
@@ -1894,7 +2219,11 @@ def add_collection_arguments(parser):
 
 
 def selected_collection(args):
-    return read_collection(args.collection, args.machine, args.extension)
+    """Return resolved entries for the build and the original selection paths for output protection."""
+    keep = [p for p in (args.collection, getattr(args, 'layout', None), *args.machine, *args.extension)
+            if p is not None]
+    entries = read_collection(args.collection, args.machine, args.extension, keep=keep)
+    return entries, keep
 
 
 COMMANDS = {
@@ -1911,6 +2240,8 @@ def main(argv=None, command=None):
     parser.add_argument('--compiler', type=Path, help='pinned Blackfin GCC bundle root (default: local/toolchain)')
     if command == 'verify':
         parser.add_argument('--package', type=Path, required=True)
+        parser.add_argument('--source-root', nargs=2, type=Path, action='append', default=[], metavar=('OLD', 'NEW'),
+                            help='verify relocated machine or extension sources under NEW instead of OLD; repeatable')
     else:
         parser.add_argument('--out', type=Path, required=True)
         add_overwrite_argument(parser)
@@ -1928,8 +2259,6 @@ def main(argv=None, command=None):
         parser.add_argument('--layout', type=Path,
                             help="the machine numbers your OP-XY's projects use: the layout.json of your last build")
     args = parser.parse_args(argv)
-    # A failed command removes only the --out folder it created itself.
-    created = command != 'verify' and not args.out.exists()
     try:
         if command != 'verify':
             sweep = (args.sweep or args.profiling) == 'on'
@@ -1940,36 +2269,39 @@ def main(argv=None, command=None):
             require((args.stock_content / 'op1_factory.json').is_file(),
                     f'--stock-content must be the folder holding op1_factory.json '
                     f'(a copy of the device\'s /content): {args.stock_content}')
-        # A package records the collection it was built from.
-        entries = package_collection(args.package) if command == 'verify' else selected_collection(args)
+        if command != 'verify':
+            entries, keep = selected_collection(args)
         layout = read_layout(args.layout, build=command == 'build') if command != 'verify' and args.layout else None
-        profile, machines, definitions = configuration(entries, layout)
-        tools = resolve_toolchain(args.toolchain, args.compiler)
-        tool_paths(tools[0])
-        compiler_paths(tools[1])
+        if command != 'build':
+            if command == 'compile':
+                profile, machines, definitions = configuration(entries, layout)
+            tools = resolve_toolchain(args.toolchain, args.compiler)
         if command == 'compile':
-            require(not any(m.contains(args.out) for m in machines), 'Keep build output outside every machine folder')
-            output = fresh_output(args.out, args.overwrite, [*tools, *(m.root for m in machines)])
-            _module, report, _patches = compile_collection(output, *tools, profile, machines, definitions,
-                                                           startup_label.release_version(), args.profiling == 'on',
-                                                           sweep)
+            keep.extend(collection_inputs(machines, args.overwrite))
+            keep.extend(native_inputs(*tools))
+            check_output(args.out, keep)
+            with _build_output(args.out, args.overwrite, keep, tools) as output:
+                _module, report, _patches = compile_collection(output, *tools, profile, machines, definitions,
+                                                               startup_label.release_version(), args.profiling == 'on',
+                                                               sweep)
             print(json.dumps(report['sizes'], indent=2))
             print('Memory ' + memory_summary(report['memory'], report['sizes']['allocated_span_bytes'],
                                             report['module_bytes']))
             if report.get('heap_voices'):
                 print('Heap voices, reserved from the stock heap at boot: ' + ', '.join(
                     f'{name} {size / 1024:.1f} KiB' for name, size in report['heap_voices'].items()))
-            if len(report['linked']) < len(machines):
-                print('Not every machine fits at once: linked the official machines and the extensions; '
-                      'each other machine, and each extension, fits beside the official machines.')
             print('Non-bootable development module; not an OS image.')
         elif command == 'verify':
+            tool_paths(tools[0])
+            compiler_paths(tools[1])
             stock, catalog = read(args.stock_os), read(args.stock_content / 'op1_factory.json')
-            require(sha(stock) == profile['stock_sha256'], 'Stock OS hash mismatch')
-            print(json.dumps(verification(stock, catalog, args.package.resolve(), *tools), indent=2))
+            require(sha(stock) == config()['stock_sha256'], 'Stock OS hash mismatch')
+            print(json.dumps(verification(stock, catalog, args.package.resolve(), *tools,
+                                          source_roots=args.source_root), indent=2))
         else:
-            output, result = build(args.out, *tools, args.stock_os, args.stock_content, entries, layout,
-                                   args.profiling == 'on', sweep, args.overwrite)
+            output, result = build(args.out, args.toolchain, args.compiler, args.stock_os, args.stock_content,
+                                   entries, layout, args.profiling == 'on', sweep, args.overwrite,
+                                   keep=keep)
             print(json.dumps(result, indent=2))
             print('Local experimental package: ' + str(output))
             candidate = output / 'candidate'
@@ -1985,6 +2317,4 @@ def main(argv=None, command=None):
         for stream in ('output', 'stderr'):
             if isinstance(error, subprocess.CalledProcessError) and getattr(error, stream, None):
                 print(getattr(error, stream), file=sys.stderr)
-        if created and args.out.exists():
-            shutil.rmtree(args.out)
         return 1

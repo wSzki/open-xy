@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "sdk": "1.32",
+  "kind": "synth",
+  "description": "Test fixture: a synth whose voices render their note velocity."
+}

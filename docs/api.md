@@ -528,6 +528,44 @@ const opxy::u32 octave = ((static_cast<opxy::u32>(parameters[9]) >> 16) * 5) >> 
   holds the row in the header and **Press** switches pages, with Shift on or
   off, as on the device.
 
+### Automatic portamento
+
+Set `resources.autoPortamento` to the **one-based position of a continuous
+parameter**. Slots 1–8 select normal controls (SDK 1.33). This local SDK also
+accepts slots 9–16 for declared Shift entries. For example, `14` selects
+Shift + page 2, encoder 2. Shift amounts use whole percentages and can be
+step-locked, but the stock LFO cannot reach them. Omit the field for stock
+pitch behavior.
+
+An AUTO synth can also set `resources.notePriority` to a Shift enum slot
+(9–16). The first two choices select highest and lowest held pitch. All
+remaining choices select the last key pressed. Selection applies on key-down
+and key-up in Mono, Legato and the browser audition, before the pitch glide.
+It does not filter Poly notes.
+
+- In Mono or Legato, overlap and held-key return retarget the continuing
+  voice. In Poly, stock allocates and triggers a new voice as usual; only
+  that voice slides, from the current pre-bend pitch of the most recent other
+  note still held and sounding in the same lane. Earlier voices keep their
+  envelopes and pitches. Without such a source, a new gate starts at pitch
+  even through a release tail. Zero snaps to the target in any mode.
+- The amount controls a one-pole lag in log pitch. Its time constant is
+  `0.66 * amount²` seconds at a normalized amount in `(0, 1]`, using a simple
+  approximation of the original knob taper. It matches the nominal full-travel
+  RC time constant, not the resistance curve at intermediate positions. The
+  knob position is not a time in milliseconds.
+- The synth still reads `Pitch` normally. On stock 1.2.1 the SDK applies the
+  lag before the stock bend and retains separate live and sequencer pitch
+  lanes. It uses stock mono selection with a pitch-only continuation for an
+  already-held gate. On native reuse, the stock active-voice, track, token,
+  and engine guards still apply. Without `notePriority`, the selected voice
+  returns to the highest note still held in the same lane. Other instruments keep their stock play
+  modes and portamento. Ship zero stock portamento amount so the patch has
+  only one active amount knob.
+- The browser applies the overlap rule to one audition voice without
+  retrigger and defaults to the most recently held note. It does not expose
+  the stock M2 play mode, pitch bend, or the stock track LFO.
+
 ## Audio buffers and ownership
 
 [opxy/audio.hpp](../sdk/include/opxy/audio.hpp) defines the callback types.
@@ -567,6 +605,26 @@ void render(Voice& voice, Shared& shared, opxy::u32 owner,
 A synth declaring [`audioTransport`](display.md#audio-snapshots) (SDK 1.27)
 takes a final `const opxy::AudioContext&` in `render`.
 
+A synth can also define this optional callback in the namespace that defines
+`Voice` (SDK 1.32):
+
+```cpp
+void note(Voice& voice, Shared& shared, opxy::u32 velocity);
+```
+
+The adapter calls `note` once immediately before each `start`, after
+`initialize` for a new owner. An in-place restart gets a new strike but no
+new `initialize`. A waiting note keeps its latest velocity until it starts.
+A cancelled wait, a legato retune and a return to a held key do not strike.
+A new Poly voice does, even when it slides from a sounding note.
+
+Velocity is the raw **1..127** value. Use it for strike, spectrum or noise.
+Stock and the preview mixer already apply velocity gain. Engines without
+`note` keep the original lifecycle. If your engine also targets an older SDK
+without this callback, initialize its strike to 127. Check the per-synth
+`voice_capabilities` in the compile report for `velocity` and the one-based
+`autoPortamento` slot (zero if absent), not just the SDK version.
+
 Storage begins zeroed; `owner` is a stable nonzero voice ID, the stock voice
 index plus one. A large voice may declare `static constexpr unsigned
 zeroed_bytes` (a multiple of 4 for word stores) to have only that leading
@@ -581,10 +639,11 @@ The adapter notices an ended note within about three blocks while the machine
 renders other notes; after the machine's last note it notices at the next note
 start. A taken note renders one last block fading to silence, then renders
 silence; no voice index ever fails, whatever the capacity.
-Callbacks run serially per voice. The browser preview's voice stealing and
-panic use the same callbacks, but the preview always keeps 8 voices and takes
-the oldest at once: it does not model `voiceCapacity`, stock's renders, the
-spare or the fade. The SDK adapter owns the firmware object header,
+Callbacks run serially per voice. The browser initializes only active slots,
+clears the same prefix as native and calls `destroy` once at the end of each
+initialized lifetime (release tail, panic or steal). It keeps 8 slots and
+takes the oldest at once: it does not model `voiceCapacity`, stock's renders,
+the spare or the fade. The SDK adapter owns the firmware object header,
 method table and voice pool; none of that belongs in `Voice`.
 
 [LeasePool](../sdk/include/opxy/lease_pool.hpp) provides fixed typed resources.
@@ -1863,7 +1922,7 @@ names the stock file and asks for a rename. An extension's artwork file in
 | Field | Contract |
 | --- | --- |
 | `schema` | 1 |
-| `sdk` | The SDK version the machine targets, `"<major>.<minor>"`. This SDK is 1.31 and builds 1.0 to 1.31 machines. From 1.19, a synth whose voice pool exceeds 128 KiB keeps its voices on the [heap](#memory-and-limits) |
+| `sdk` | The SDK version the machine targets, `"<major>.<minor>"`. This SDK is 1.33 and builds 1.0 to 1.33 machines. From 1.19, a synth whose voice pool exceeds 128 KiB keeps its voices on the [heap](#memory-and-limits) |
 | `kind` | `synth`, `drum`, `sample`, `effect` or `player` |
 | `description` | Plain text of at most 160 characters, shown by the builder and preview |
 | `base` | Sample engines only, and required for them: the stock sampler it forks, `"sampler"` or `"drumSampler"` ([sample engines](#sample-engines)) |

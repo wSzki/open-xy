@@ -7,7 +7,7 @@ import {presetFiles, sha256} from './core.mjs';
 // Enable / Disable actions access MIDI. On a Mac with WebUSB, explicit
 // read/send actions copy files over USB and release the device afterwards.
 // Otherwise copying is manual. Flashing remains manual.
-export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirmware = async () => false, onPreviewExit = () => {}, onQuickExit = () => {}}) {
+export function createWizard({getKit, getSelected, hasDownload, getFiles, recovery, onFirmware = async () => false, onPreviewExit = () => {}, onQuickExit = () => {}}) {
   const $ = id => document.getElementById(id);
   let purpose = null, stage = null, history = [], revision = 0;
   // Set when the OS-copy guide ends in file transfer mode, so the install guide
@@ -16,13 +16,16 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
   let computer = null, busy = false, versionChecked = false;  // versionChecked: the user confirmed OS 1.2.1
   let hostPage = 1;
   let formatting = false, recoveryReturn = 'source';
-  let previewMode = false, previousComputer = null, quickMode = false;
+  let previewMode = false, previousComputer = null, quickMode = null;
+  const expertFlow = () => !!quickMode || (purpose === 'usb-recovery' && hostPage === 4);
   const previewStages = new Set(['boot', 'menu', 'open-dev-menu', 'start-transfer', 'close-field-kit',
     'transfer', 'exit-transfer', 'write-os', 'write-result', 'write-help', 'restart', 'mtp-help']);
   const sourcePreviewStages = new Set(['boot', 'menu', 'open-dev-menu', 'start-transfer', 'close-field-kit', 'transfer', 'missing-os', 'mtp-help']);
   // Installing from this page: the chosen device, progress through the build,
   // a log of what happened, and whether every file arrived. `manual` means the user chose to copy.
   let mtp = null, sending = null, log = [], delivered = false, manual = false, downloaded = false;
+  let installing = null, recoveryId = null;
+  const BUILD_CHANGED = 'The build changed during the copy. Do not flash.';
   // Finish opening or closing a USB interface before another attempt can use it.
   let opening = null, closing = Promise.resolve();
   let sourceBackupUrl = null;
@@ -44,13 +47,21 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
       const pendingOpen = opening;
       closing = closing.then(async () => {
         if (pendingOpen) await pendingOpen.catch(() => {});
-        await device.close();
+        return device.close();
       });
     }
     return closing;
   }
-  const stopSending = () => { sending = null; closeTransfer(mtp); };
-  const release = () => { stopSending(); mtp = null; log = []; delivered = false; };
+  // Stop between MTP operations. The install owns USB through rollback.
+  const stopSending = () => {
+    if (installing) { installing.abort(new Error('Copy stopped by you.')); return; }
+    sending = null; closeTransfer(mtp);
+  };
+  const release = () => {
+    stopSending(); mtp = null; delivered = false;
+    for (const entry of log) if (entry.href) URL.revokeObjectURL(entry.href);
+    recoveryId = null; log = [];
+  };
   const sendsDirectly = () => computer === 'mac' && (previewMode || Mtp.supported()) && !manual;
   const isDisabling = () => ['disable', 'recover'].includes(purpose);
   const direct = () => stage === 'transfer' && ['source', 'install'].includes(purpose) && sendsDirectly();
@@ -72,6 +83,14 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
   window.addEventListener('pagehide', () => { session.close(); release(); clearSourceBackup(); });
   const action = (label, next, id) => ({label, next, id});
   function content() {
+    if (recoveryId) return ['Recover an interrupted USB copy.',
+      'Do not flash. Keep this site’s data and save the private backups below. Use the same OP–XY.',
+      [action('Check restored files', null, 'mtp-check')], [
+        'Close any other copy session. Save transfer.json and the original files outside the SDK.',
+        'Use Field Kit or OpenMTP to restore the listed originals to their exact paths. Restore os.ldr last.',
+        'Remove a new file only if its SHA-256 matches transfer.json. Leave unknown files and folders alone.',
+        'Quit the transfer app, then check the restored files. This check only reads the device.',
+      ]];
     if (quickMode && stage === 'transfer') return [
       delivered ? 'Files verified on your OP–XY.' : busy ? 'Building and copying…' : 'Build and copy',
       delivered ? 'Exit MTP (track 2), write OS (track 5), wait for “firmware written ok!”, then power-cycle.'
@@ -172,9 +191,9 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
     if (!stage) return;
     const [title, detail, actions, instructions = []] = content();
     $('device-flow').dataset.stage = stage;
-    $('device-flow').dataset.quick = String(quickMode);
+    $('device-flow').dataset.quick = String(!!quickMode);
     $('device-flow').setAttribute('aria-busy', String(busy));
-    const flowName = purpose === 'recover' ? (formatting ? 'Restore MTP connection' : 'Restore missing OS') : purpose === 'disable' ? 'Disable dev menu' : purpose === 'source' ? 'Copy OS' : 'Install on your OP–XY';
+    const flowName = recoveryId ? 'USB recovery' : purpose === 'recover' ? (formatting ? 'Restore MTP connection' : 'Restore missing OS') : purpose === 'disable' ? 'Disable dev menu' : purpose === 'source' ? 'Copy OS' : 'Install on your OP–XY';
     $('flow-progress').textContent = previewMode ? flowName + ' preview' : flowName + ' · Step ' + (history.length + 1);
     $('flow-preview-note').hidden = !previewMode;
     $('flow-preview-note').textContent = formatting ? 'Preview only. No device actions are performed.' : ['source', 'recover'].includes(purpose) ? 'Preview only. Return to the builder to read your original OS.' : 'Preview only. Build firmware in the builder to send files to your OP–XY.';
@@ -187,7 +206,7 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
     if (install) kit?.machines.filter(m => getSelected().includes(m.id)).forEach(m => files.push(...Object.keys(presetFiles(m))));
     const visual = Visuals.guide(stage, {install, computer, files, disabling: isDisabling(), recovering: purpose === 'recover'});
     $('flow-visual').replaceChildren(visual);
-    $('flow-file-details').hidden = stage !== 'transfer';
+    $('flow-file-details').hidden = !!recoveryId || stage !== 'transfer';
     if (focus) $('flow-file-details').open = false;
     $('flow-files').replaceChildren(...(stage === 'transfer' ? [Visuals.fileMap(install, files, install && sendsDirectly())] : []));
     $('flow-detail').textContent = detail; $('flow-detail').hidden = !detail;
@@ -196,13 +215,13 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
       span.textContent = text; li.append(span); return li;
     }));
     $('flow-instructions').hidden = !instructions.length;
-    $('flow-copy-reminder').hidden = !install || stage !== 'transfer' || sendsDirectly();
-    $('flow-install-reminder').hidden = !install || !['transfer', 'exit-transfer', 'write-os'].includes(stage);
+    $('flow-copy-reminder').hidden = !!recoveryId || !install || stage !== 'transfer' || sendsDirectly();
+    $('flow-install-reminder').hidden = !!recoveryId || !install || !['transfer', 'exit-transfer', 'write-os'].includes(stage);
     $('recovery-downloads').hidden = !['mtp-help', 'format-upload'].includes(stage) && (purpose !== 'recover' || stage !== 'disabled');
     $('recovery-disable-again').hidden = stage !== 'disabled';
     $('flow-missing-os').hidden = purpose !== 'source' || stage !== 'transfer';
     $('missing-os-help').disabled = busy;
-    $('mtp-help-button').hidden = !['source', 'install'].includes(purpose) || !['start-transfer', 'close-field-kit', 'transfer'].includes(stage);
+    $('mtp-help-button').hidden = !!recoveryId || !['source', 'install'].includes(purpose) || !['start-transfer', 'close-field-kit', 'transfer'].includes(stage);
     $('mtp-help-button').disabled = busy;
     $('mtp-faq').hidden = stage !== 'mtp-help';
     const visibleActions = previewMode && purpose === 'install' && stage === 'transfer'
@@ -221,6 +240,7 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
           return advance('enable');
         }
         if (a.id === 'format-start') { formatting = true; recoveryReturn = purpose; inTransfer = resumed = sourceReadDirectly = false; history = []; stage = null; }
+        if (a.id === 'mtp-check') return checkRestored();
         if (a.id === 'mtp-send') return sendBuild();
         if (a.id === 'mtp-read') return readOriginal();
         if (a.id === 'mtp-manual') { manual = true; sourceReadDirectly = false; release(); status(); return render(true); }
@@ -231,12 +251,13 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
       return button;
     }));
     renderDirect();
-    $('dev-cancel').hidden = !busy;
-    $('dev-cancel').textContent = purpose === 'source' && direct() ? 'Stop reading' : sending ? 'Stop sending' : 'Cancel connection';
-    $('flow-back').hidden = !history.length || ['write-os', 'write-result', 'write-help', 'disabled', 'format-drive', 'format-upload'].includes(stage);
+    $('dev-cancel').hidden = !busy || !!recoveryId || !!installing?.signal.aborted;
+    $('dev-cancel').textContent = purpose === 'source' && direct() ? 'Stop reading' : installing ? 'Stop sending' : 'Cancel connection';
+    $('flow-back').hidden = !!recoveryId || !history.length || ['write-os', 'write-result', 'write-help', 'disabled', 'format-drive', 'format-upload'].includes(stage);
     $('flow-back').disabled = $('flow-exit').disabled = busy;
-    $('flow-exit').textContent = quickMode ? 'Back to expert mode' : previewMode ? 'Back to builder' : hostPage === 1 ? 'Back to file choice' : 'Back to install choice';
-    $('flow-download').hidden = previewMode || hostPage !== 4 || !hasDownload() || sendsDirectly();
+    $('flow-exit').textContent = expertFlow() ? 'Back to expert mode'
+      : previewMode ? 'Back to builder' : hostPage === 4 ? 'Back to install choice' : computer ? 'Back to file choice' : 'Back';
+    $('flow-download').hidden = !!recoveryId || previewMode || hostPage !== 4 || !hasDownload() || sendsDirectly();
     $('connection-help').hidden = !['enable', 'menu-help', 'missing-os', 'restart', 'disabled'].includes(stage);
     if (['enable', 'menu-help', 'missing-os', 'restart', 'disabled'].includes(stage) && !supported()) status('MIDI access is unavailable in this browser. Use Connection help below.', true);
     if (focus) { $('flow-title').focus(); Visuals.reveal($('device-flow')); }
@@ -251,38 +272,42 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
     if (stage) history.push(stage);
     stage = next; status(); render(true);
   }
-  function begin(nextPurpose, page = nextPurpose === 'install' ? 4 : 1, preview = null) {
-    exit(false); quickMode = false; purpose = nextPurpose; hostPage = page; manual = false; formatting = false; recoveryReturn = 'source';
+  function begin(nextPurpose, page = nextPurpose === 'install' ? 4 : 1, preview = null, prepare = null) {
+    exit(false); purpose = nextPurpose; hostPage = page; manual = false; formatting = false; recoveryReturn = 'source';
     previousComputer = computer;
     previewMode = !!preview;
     if (preview) { computer = preview.computer; manual = downloaded = false; }
-    $('os-version').hidden = $('os-update').hidden = $('computer-choice').hidden = true;
-    if (hostPage === 1) $('source-start').hidden = $('file-panel').hidden = $('file-actions').hidden = true;
-    else $('download-overview').hidden = $('download-actions').hidden = true;
+    if (prepare) { computer = 'mac'; quickMode = {prepare, files:null}; }
+    if (hostPage === 1) {
+      $('os-version').hidden = $('os-update').hidden = $('computer-choice').hidden = true;
+      $('source-start').hidden = $('file-panel').hidden = $('file-actions').hidden = true;
+    } else $('download-overview').hidden = $('download-actions').hidden = true;
     $(hostPage === 1 ? 'source-flow-host' : 'install-flow-host').append($('device-flow'));
     $('device-flow').hidden = false;
     // Resume only in the transfer mode the device is already in.
     resumed = !previewMode && purpose === 'install' && inTransfer && !!computer && computer === transferComputer;
-    advance(preview?.stage ?? (!resumed ? 'boot' : sendsDirectly() && !sourceReadDirectly ? 'close-field-kit' : 'transfer'));
+    if (quickMode || nextPurpose === 'usb-recovery') advance('transfer');
+    else advance(preview?.stage ?? (!resumed ? 'boot' : sendsDirectly() && !sourceReadDirectly ? 'close-field-kit' : 'transfer'));
   }
   function exit(focus = true) {
-    const previous = purpose, wasPreview = previewMode, wasQuick = quickMode;
-    quickMode = false;
+    const previous = purpose, wasPreview = previewMode, wasQuick = expertFlow();
+    quickMode = null;
     previewMode = false;
-    if (wasPreview) computer = previousComputer;
+    if (wasPreview || wasQuick) computer = previousComputer;
     revision++; stage = purpose = null; history = [];
     busy = false; session.close(); release(); status();
     $('device-flow').hidden = true;
     $('download-overview').hidden = $('download-actions').hidden = false;
-    if (previous && (hostPage === 1 || wasPreview)) {
+    if (previous && hostPage === 1) {
       $('source-start').hidden = !computer; $('computer-choice').hidden = !!computer || !versionChecked;
       $('os-version').hidden = !!computer || versionChecked;
     }
     if (focus && wasQuick) { onQuickExit(); return; }
     if (focus && wasPreview) { onPreviewExit(); return; }
     if (focus && previous) {
-      $(hostPage === 1 ? 'source-title' : 'download-title').focus();
-      Visuals.reveal($(hostPage === 1 ? 'source-start' : 'download-overview'));
+      const [title, panel] = hostPage === 4 ? ['download-title', 'download-overview']
+        : computer ? ['source-title', 'source-start'] : versionChecked ? ['computer-title', 'computer-choice'] : ['os-version-title', 'os-version'];
+      $(title).focus(); Visuals.reveal($(panel));
     }
   }
   function setFirmwareState(state) {
@@ -346,74 +371,175 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
     $('mtp-current').textContent = `${purpose === 'source' ? 'Reading' : 'Sending'} ${path} · ${size(fileDone)} of ${size(fileSize)}`;
   }
   function renderDirect() {
-    $('mtp-title').textContent = purpose === 'source' ? 'Reading from your OP–XY' : 'Sending to your OP–XY';
-    $('mtp-panel').hidden = !direct() || (!sending && !log.length);
+    $('mtp-title').textContent = recoveryId ? 'Files that may have changed' : purpose === 'source' ? 'Reading from your OP–XY' : 'Sending to your OP–XY';
+    $('mtp-panel').hidden = !recoveryId && (!direct() || (!sending && !log.length));
     $('mtp-sending').hidden = !sending;
     $('mtp-log').hidden = !log.length;
-    $('mtp-log').replaceChildren(...log.map(({text, kind}) => {
-      const li = document.createElement('li'); li.textContent = text; li.dataset.kind = kind; return li;
+    $('mtp-log').replaceChildren(...log.map(({text, kind, href, download}) => {
+      const li = document.createElement('li'); li.textContent = text; li.dataset.kind = kind;
+      if (href) {
+        const link = document.createElement('a');
+        link.href = href; link.download = download; link.textContent = 'Save ' + download;
+        li.append(link);
+      }
+      return li;
     }));
-    $('mtp-log').scrollTop = $('mtp-log').scrollHeight;
+    $('mtp-log').scrollTop = recoveryId ? 0 : $('mtp-log').scrollHeight;
     showProgress();
   }
   const note = (text, kind = 'info') => { log.push({text, kind}); renderDirect(); };
-  // Content first and the OS last, so os.ldr on the device means the copy finished.
-  const order = path => path === 'os.ldr' ? 2 : path.startsWith('content/') ? 0 : 1;
+  function showRecovery({manifest, backups}) {
+    for (const entry of log) if (entry.href) URL.revokeObjectURL(entry.href);
+    recoveryId = manifest.id; delivered = false; sending = null;
+    log = [{text: manifest.time + ' · ', kind: 'info', download: 'transfer.json',
+      href: URL.createObjectURL(new Blob([JSON.stringify(manifest, null, 2)], {type: 'application/json'}))}];
+    for (const [i, {path}] of manifest.files.entries()) {
+      const original = backups[i];
+      log.push(original ? {text: `Restore ${path} · `, kind: 'info', download: path.split('/').pop(),
+        href: URL.createObjectURL(new Blob([original], {type: 'application/octet-stream'}))}
+        : {text: `New file: ${path} · Check before removing`, kind: 'info'});
+    }
+    render(true);
+  }
+  // Reach the backups after a reload without a working USB connection, a
+  // loaded OS or another build. Preview links never enable recovery actions.
+  let recoveryButton;
+  async function reviewRecovery(button, openExpert) {
+    if (busy || stage || previewMode) return;
+    const ticket = ++revision;
+    let record;
+    try { record = await Mtp.Device.pending(recovery); }
+    catch (error) { if (ticket === revision) button.textContent = error.message; return; }
+    if (ticket !== revision) return;
+    if (!record) { button.textContent = 'No interrupted USB copy. Check again'; return; }
+    recoveryButton = button;
+    openExpert?.();
+    begin('usb-recovery', openExpert ? 4 : 1);
+    showRecovery(record);
+  }
+  for (const [host, id] of [['source-start', 'mtp-recovery'], ['os-version', 'mtp-recovery-version']]) {
+    const button = document.createElement('button');
+    button.type = 'button'; button.className = 'secondary'; button.id = id;
+    button.textContent = 'Check for an interrupted USB copy';
+    button.onclick = () => reviewRecovery(button);
+    $(host).append(button);
+  }
+  async function checkRestored() {
+    if (!recoveryId || previewMode || busy) return;
+    if (!Mtp.supported()) return status('Checking restored files needs a desktop browser with WebUSB. Restore them with Field Kit or OpenMTP instead.', true);
+    if (!window.confirm('Have you restored the original files on the same OP–XY? Checking removes the local backups only if the USB serial number and every file match.')) return;
+    const ticket = revision;
+    let device, restored = false;
+    busy = true; render(); status('Choose the original OP–XY to check your files…');
+    try {
+      device = await Mtp.Device.request(navigator.usb, recovery);
+      if (ticket !== revision) return;
+      mtp = device;
+      if (!await openTransfer(device, ticket)) return;
+      await device.verifyRecovery(recoveryId);
+      restored = true;
+    } catch (error) {
+      if (ticket === revision) status(error.message, true);
+    } finally {
+      if (ticket === revision) await closeTransfer(device);
+      if (ticket === revision) {
+        mtp = null; busy = false;
+        if (restored) {
+          release();
+          if (purpose === 'usb-recovery') {
+            recoveryButton.textContent = 'Original files verified. Check again';
+            exit();
+          }
+          status('Original files verified. No new files were sent.');
+        }
+        render();
+      }
+    }
+  }
   // The chooser needs the click's user activation, so request before any await.
   // The device is open only while sending, so other apps can use it in between.
-  async function sendBuild(prepare) {
-    if (previewMode || busy || !direct()) return;
-    const ticket = revision, request = mtp ? Promise.resolve(mtp) : Mtp.Device.request();
+  async function sendBuild() {
+    if (previewMode || busy || recoveryId || !direct()) return;
+    const ticket = revision, request = mtp ? Promise.resolve(mtp) : Mtp.Device.request(navigator.usb, recovery);
     busy = true; log = []; render(); status(mtp ? '' : 'Choose your OP–XY when your browser asks…');
     let device;
     try {
       device = await request;
       if (ticket !== revision) return;
-      mtp = device;
-      if (prepare && !await prepare()) throw new Error('Build failed. Return to expert mode and check your configuration.');
+      const pending = await Mtp.Device.pending(recovery);
       if (ticket !== revision) return;
-      const files = Object.entries(getFiles() ?? {}).sort(([a], [b]) => order(a) - order(b) || a.localeCompare(b));
-      const total = files.reduce((n, [, bytes]) => n + bytes.length, 0);
-      if (!files.length) throw new Error('This build is no longer available. Build it again, then send it.');
+      if (pending) { showRecovery(pending); return; }
+      mtp = device;
+      // Reuse a prepared artifact only for a transfer retry on the same inputs.
+      if (quickMode && (!quickMode.files || quickMode.files !== getFiles())) {
+        quickMode.files = null;
+        if (!await quickMode.prepare()) throw new Error('Build failed. Return to expert mode and check your configuration.');
+        if (ticket !== revision) return;
+      }
+      const files = getFiles();
+      if (!files?.['os.ldr']?.length) throw new Error('This build is no longer available. Build it again, then send it.');
+      if (quickMode) quickMode.files = files;
+      const sizes = Object.values(files), count = sizes.length, total = sizes.reduce((n, bytes) => n + bytes.length, 0);
       status(); note('Connecting to your OP–XY…');
       if (!await openTransfer(device, ticket)) return;
-      note('Connected. Sending ' + files.length + ' files, ' + size(total) + '.');
+      if (files !== getFiles()) throw new Error('The build changed while connecting. Try again.');
+      note(`Connected. Checking ${count} files, ${size(total)}, and preparing a recovery backup…`);
+      installing = new AbortController();
+      const checkBuild = () => {
+        if (files !== getFiles()) throw new Error(BUILD_CHANGED);
+      };
+      render();
       const started = performance.now();
-      let before = 0;
-      for (const [index, [path, bytes]] of files.entries()) {
-        let replaced = false;
-        sending = {path, index, count: files.length, done: before, total, fileDone: 0, fileSize: bytes.length, started}; renderDirect();
-        await device.send(path, bytes, {
-          replace: async () => true,
-          onStep: (kind, at) => { if (ticket !== revision) return; if (kind === 'folder') note('Created ' + at + '/'); else replaced = true; },
-          onProgress: part => {
-            if (ticket !== revision || !sending) return;
-            sending.fileDone = Math.round(part * bytes.length); sending.done = before + sending.fileDone; showProgress();
-          },
-        });
-        if (ticket !== revision) return;
-        note('Verifying ' + path + '…');
-        const readback = await device.read(path, {maxBytes: Math.max(1, bytes.length)});
-        if (ticket !== revision) return;
-        if (await sha256(readback) !== await sha256(bytes)) throw new Error('Readback mismatch: ' + path + '. Do not flash this copy.');
-        if (ticket !== revision) return;
-        before += bytes.length;
-        note(`${replaced ? 'Replaced' : 'Added'} ${path} · ${size(bytes.length)} · verified`, 'done');
-      }
+      let before = 0, index = 0, verb;
+      const copied = await device.install(files, {
+        signal: installing.signal, checkBuild,
+        replace: paths => ticket === revision && window.confirm(
+          `Replace ${paths.length} existing file(s) on your OP–XY?\n\n${paths.join('\n')}\n\n` +
+          'The originals will be saved in this browser until copying or restoration is verified. Keep this site’s data until then.'),
+        onStep(kind, path) {
+          if (ticket !== revision) return;
+          if (kind === 'start') {
+            verb = 'Added';
+            sending = {path, index, count, done: before, total, fileDone: 0, fileSize: files[path].length, started};
+            renderDirect();
+          } else if (kind === 'folder') note('Created ' + path + '/');
+          else if (kind === 'replace') verb = 'Replaced';
+          else if (kind === 'unchanged') verb = 'Unchanged';
+          else if (kind === 'verified') {
+            before += sending.fileSize; index++;
+            sending.fileDone = sending.fileSize; sending.done = before;
+            note(`${verb} ${path} · ${size(sending.fileSize)} · verified`, 'done');
+            if (index === count) $('dev-cancel').hidden = true;
+          }
+        },
+        onProgress(part) {
+          if (ticket !== revision || !sending) return;
+          sending.fileDone = Math.round(part * sending.fileSize); sending.done = before + sending.fileDone; showProgress();
+        },
+      });
+      if (ticket !== revision) return;
+      if (!copied) throw new Error('Copy cancelled. No device files were changed.');
+      installing.signal.throwIfAborted();
+      checkBuild();
       delivered = true;
-      note(`Done · ${files.length} files, ${size(total)} in ${((performance.now() - started) / 1000).toFixed(1)} s`, 'done');
+      note(`Done · ${count} files, ${size(total)} in ${((performance.now() - started) / 1000).toFixed(1)} s`, 'done');
     } catch (error) {
       if (ticket !== revision) return;
       // The chooser rejects with NotFoundError when it's dismissed.
       const message = !device && error.name === 'NotFoundError' ? 'No OP–XY chosen.' : error.message || String(error);
-      if (log.length) note('Stopped: ' + message + (sending ? ' Select Try again to send every file again.' : ''), 'error');
+      if (error.recovery) showRecovery(error.recovery);
+      else if (log.length) note('Stopped: ' + message, 'error');
       status(message, true);
-      // The device may have been unplugged; Try again asks the browser for it afresh.
+      // Any later connection starts with a new chooser and a recovery check.
       mtp = null;
     } finally {
-      // A cancelled attempt was already closed by Stop sending or leaving the step.
-      if (ticket === revision) await closeTransfer(device);
-      if (ticket === revision) { busy = false; sending = null; render(); }
+      // A cancelled attempt was already closed by Stop sending or leaving the
+      // step; only the attempt that still owns the step closes it here.
+      if (ticket === revision && await closeTransfer(device) === false) {
+        delivered = false;
+        status('USB cancellation did not settle. Disconnect your OP–XY and reconnect it. Do not flash.', true);
+      }
+      if (ticket === revision) { busy = false; installing = null; sending = null; render(); }
     }
   }
   async function readOriginal() {
@@ -473,11 +599,16 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
       : 'Direct USB access is unavailable. Download the ZIP and copy it manually.';
   }
   $('dev-cancel').onclick = () => {
-    const stopped = !!sending, reading = purpose === 'source' && direct();
+    if (installing) {
+      // Do not tear down the session needed for rollback.
+      installing.abort(new Error('Copy stopped by you.'));
+      render(); status('Stopping and checking your original files…');
+      return;
+    }
+    const reading = purpose === 'source' && direct();
     revision++; busy = false; session.close(); stopSending();
     if (reading) { log.push({text: 'Reading stopped. No device files were changed.', kind: 'error'}); render(); status('Select Try again to read the OS again.'); return; }
-    if (stopped) log.push({text: 'Stopped by you. Files already sent stay on your OP–XY.', kind: 'error'});
-    render(); status(stopped ? 'Sending stopped. Select Try again to send every file again.' : 'Connection cancelled.');
+    render(); status('Connection cancelled.');
   };
   $('flow-back').onclick = () => {
     if (busy || !history.length) return;
@@ -531,6 +662,7 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
   // Each route offers only what it needs: a Mac with WebUSB sends from this
   // page; Windows, or a Mac browser without WebUSB, downloads the ZIP.
   function chooseRoute(name, event) {
+    if (busy) { event.preventDefault(); return; }
     computer = name; manual = false;
     if (sendsDirectly()) { event.preventDefault(); if (hasDownload()) begin('install'); return; }
     downloaded = true;
@@ -552,11 +684,12 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
   return {
     clearSourceBackup,
     setFirmwareState,
+    reviewRecovery,
     supportsQuickInstall: () => Mtp.supported(),
     quickInstall(prepare) {
       if (busy || previewMode || !Mtp.supported()) return;
-      computer = 'mac'; begin('install'); quickMode = true; history = []; advance('transfer');
-      return sendBuild(prepare);
+      begin('install', 4, null, prepare);
+      return sendBuild();
     },
     previewLink(hash) {
       const match = /^#preview\/(source\/)?(mac|windows)\/([a-z-]+)$/.exec(hash);
@@ -565,7 +698,19 @@ export function createWizard({getKit, getSelected, hasDownload, getFiles, onFirm
       return true;
     },
     previewPage() { return previewMode ? hostPage : null; },
-    invalidate() { downloaded = false; if (hostPage === 4) exit(false); },
-    navigate(page) { if (stage && page !== hostPage) exit(false); if (page === 4) renderRoute(); },
+    invalidate() {
+      downloaded = delivered = false;
+      if (quickMode) quickMode.files = null;
+      // Keep the ticket, interface and recovery view until install settles.
+      // Changing revision or leaving here would abandon its rollback.
+      if (installing) installing.abort(new Error(BUILD_CHANGED));
+      else if (!busy && hostPage === 4) exit(false);
+    },
+    navigate(page) {
+      if (busy) return false;
+      if (!stage) ++revision;  // leave a pending backup lookup on its original page
+      if (stage && page !== hostPage) exit(false);
+      if (page === 4) renderRoute();
+    },
   };
 }

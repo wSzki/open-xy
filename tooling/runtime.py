@@ -174,6 +174,13 @@ def normalize_member(data):
     return bytes(out)
 
 
+def candidates(archive):
+    """Normalize only reviewed members of the compiler's authenticated snapshot."""
+    require(archive is not None, 'This compiler profile has no authenticated arithmetic runtime (docs/toolchain.md)')
+    return {name: normalize_member(data) for name, data in archive_members(archive).items()
+            if name[:-2] in MEMBERS}
+
+
 def select(objects, candidates, absolute=()):
     """Select a deterministic arithmetic closure; unknown imports remain errors at link."""
     defined, undefined = set(absolute), set()

@@ -14,7 +14,7 @@ from tooling import extensions, screen, startup_label, stock_tables
 from tooling.adapters import catalog_defaults
 from tooling.firmware import active_services, assemble, hook_instruction, hook_symbol, patch_active
 from tooling.machines import number_layout
-from tooling.native import configuration, number_suffixes, package_collection
+from tooling.native import browser_reference, configuration, number_suffixes, package_collection
 
 
 def check_startup_label(module, symbols, base, expected):
@@ -182,11 +182,28 @@ def check_expanded(directory, kit, stock, boot_label):
     return len(selections)
 
 
+def check_reference(source, fit, collection, linked, everything):
+    """A complete package has an OS file; a browser fit never has deployable files."""
+    source_profiling = (fit or json.loads((source / 'manifest.json').read_bytes())).get('profiling')
+    require(type(source_profiling) is bool, 'Source package profiling must be a boolean')
+    source_suffix = '.ldr' if source_profiling else '.profiling-off.ldr'
+    actual = everything.with_suffix(source_suffix).read_bytes()
+    if fit:
+        require(fit['requested'] == [m.id for m in collection] and linked == fit['linked'] and
+                sha(actual) == fit['os_sha256'],
+                'Browser firmware differs from the fit reference')
+    else:
+        require(linked == [m.id for m in collection] and actual == (source / 'candidate/os.ldr').read_bytes(),
+                'Browser firmware differs from the complete native package')
+
+
 def verify_generated(directory, stock_file, content):
     """Independently compare the generated browser artifacts against GNU and Python."""
     kit = json.loads((directory / 'kit.json').read_text(encoding='utf-8'))
     # Definitions of the machines the kit was built from, wherever they live.
-    collection = configuration(package_collection(directory / 'source'))[1]
+    source = directory / 'source'
+    fit = browser_reference(source)
+    collection = configuration(fit['collection'] if fit else package_collection(source))[1]
     definitions = {m.id: m.definition for m in collection}
     extension_sources = {e.id: e for e in collection.extensions}
     stock = stock_file.read_bytes()
@@ -201,9 +218,8 @@ def verify_generated(directory, stock_file, content):
     width = sum(widths[c - 32] + 1 for c in label)
     left = 240 - width // 2
     require(0 < width and 100 <= left and left + width <= 400, 'Startup label exceeds its drawing area')
-    # The browser links the native objects in native order, so selecting the machines
-    # the native package links (all of them when they fit), with every extension,
-    # reproduces it exactly.
+    # Every linked machine and extension, using the full catalogue layout,
+    # reproduces either the complete package or the nondeployable fit reference.
     selections = json.loads((directory / 'reference/selections.json').read_text())
     linked = kit.get('linked', [m['id'] for m in kit['machines']])
     full = [r for r in selections if set(r['selected']) == set(linked) and r['layout'] is not None and
@@ -213,11 +229,7 @@ def verify_generated(directory, stock_file, content):
     require(full[0]['layout'] == json.loads((directory / 'source/layout.json').read_bytes())['machines'],
             "The linked machines' selection must use the native package's layout")
     everything = directory / 'reference' / full[0]['name']
-    source_profiling = json.loads((directory / 'source/manifest.json').read_bytes()).get('profiling')
-    require(type(source_profiling) is bool, 'Source package profiling must be a boolean')
-    source_suffix = '.ldr' if source_profiling else '.profiling-off.ldr'
-    require(everything.with_suffix(source_suffix).read_bytes() == (directory / 'source/candidate/os.ldr').read_bytes(),
-            'Browser firmware for the linked machines differs from the native package')
+    check_reference(source, fit, collection, linked, everything)
     for result in selections:
         prefix = directory / 'reference' / result['name']
         module, symbols = check_module(prefix, result, kit['profile'], boot_label)

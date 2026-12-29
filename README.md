@@ -1,5 +1,11 @@
 # OP-XY SDK
 
+> **OneZeroOne build branch.** This fork supports high, low and last-note priority
+> in Mono and Legato, plus automatic glide on a Shift control. OneZeroOne uses
+> `notePriority: 13` and `autoPortamento: 16`. Use the [local build tools](docs/build.md)
+> and [this revision’s toolchain](docs/toolchain.md), not the hosted builder.
+> Tested in emu-xy with OS 1.2.1, not on hardware.
+
 Write an instrument in C++, audition it in a browser, and build it into
 firmware for an OP-XY running OS 1.2.1. The same sound and display code
 compiles to WebAssembly for previews and to Blackfin for the device.

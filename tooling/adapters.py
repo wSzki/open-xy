@@ -16,7 +16,7 @@ from typing import NamedTuple
 
 from . import audio_telemetry
 from .benchmark import append_callback
-from .definitions import (KIT_CONTROLS_SDK, SDK_1_25, TRACK_INSTRUMENT_SDK, extended_display, ROOT, STOCK_VOICES, SYNTH_POSITIONS, SYNTH_SHIFT_ENTRIES, control_positions, hidden_pages, paged,
+from .definitions import (KIT_CONTROLS_SDK, SDK_1_25, TRACK_INSTRUMENT_SDK, auto_portamento_slot, extended_display, ROOT, STOCK_VOICES, SYNTH_POSITIONS, SYNTH_SHIFT_ENTRIES, control_positions, hidden_pages, paged,
                           shift_choices, shift_field, shift_parameters, stock_shift_codes, synth_shift,
                           validate_definition)
 
@@ -136,10 +136,11 @@ def generate_voice(directory, m, sweep=False, idle=False):
         controls = (controls.replace('const opxy::i32* controls', 'const opxy::i32* stock_controls', 1) +
                     '        opxy::i32 controls[2 * opxy::parameter_slots];\n'
                     '        for (unsigned i = 0; i < opxy::parameter_slots; ++i) controls[i] = stock_controls[i];\n'
-                    '        static opxy::i32 shift_kept[kVoices][2];\n'
-                    '        shift_words(parameters, controls + opxy::parameter_slots, shift_kept[slot - voices]);\n')
+                    '        shift_words(parameters, controls + opxy::parameter_slots, voice_shift[slot - voices]);\n')
     values = dict(voice_values(m.definition), SWEEP_DECLARATIONS=declarations, SWEEP_CONTROLS=controls,
                   SHIFT_ROW=shift_row,
+                  SHIFT_STORAGE='static ShiftCache voice_shift[kVoices];\n' if shift_row else '',
+                  SHIFT_RELEASE='    voice_shift[&slot - voices] = {};\n' if shift_row else '',
                   PREFIX=m.prefix, NAME=m.native_name, LABELS=stock_labels(m),
                   CAPACITY=m.definition['resources']['voiceCapacity'])
     values.pop('PEAK')
@@ -331,21 +332,18 @@ SHIFT_ROW = '''#include "synth_shift.hpp"
 static const opxy::u8 kShiftDefaults[8] = {{{defaults}}};
 static const opxy::u8 kShiftTops[8] = {{{tops}}};
 static const opxy::u32 kShiftBuckets[8] = {{{buckets}}};
-// The row's eight words as render receives them, from the track record's words 36 and
-// 37. A word without the mark that isn't 0 is a step-lock handle stock's lock pass has
-// just written there, which the SDK replaces with the step's row before the note
-// starts (synth_controls.cpp sdk_synth_shift_play): the voice keeps playing the last
-// row it read until then.
-static void shift_words(const opxy::i32* record, opxy::i32* out, opxy::i32* kept) {{
+// Keep each half of a live row while stock exposes a transient lock handle.
+// Zero is an explicit return to defaults, not a handle. The cache belongs to
+// the current voice or track and is cleared when that ownership ends.
+struct ShiftCache {{ opxy::i32 words[2]; }};
+static void shift_words(const opxy::i32* record, opxy::i32* out, ShiftCache& kept) {{
     namespace row = opxy::platform::synth_shift;
-    opxy::i32 words[2];
     for (opxy::u32 w = 0; w < 2; ++w) {{
-        words[w] = record[row::kFirstWord + w];
-        if (words[w] & row::kMark) kept[w] = words[w];
-        else if (words[w]) words[w] = kept[w];
+        const opxy::i32 word = record[row::kFirstWord + w];
+        if (!word || (word & row::kMark)) kept.words[w] = word;
     }}
     for (opxy::u32 i = 0; i < row::kEntries; ++i) {{
-        opxy::u32 field = row::field(words[i / row::kPerWord], i, kShiftDefaults);
+        opxy::u32 field = row::field(kept.words[i / row::kPerWord], i, kShiftDefaults);
         if (field > kShiftTops[i]) field = kShiftTops[i];
         out[i] = kShiftBuckets[i] ? row::choice(field, kShiftBuckets[i]) : kShiftTops[i] ? row::amount(field) : 0;
     }}
@@ -614,6 +612,16 @@ def generate_voice_preview(directory, definition, *, kind='synth'):
     """Browser preview voices for a synth or drum definition (curated or local)."""
     require(kind in ('synth', 'drum'), 'Browser previews audition synths and drums')
     values = voice_values(validate_definition(definition, kind))
+    slot = auto_portamento_slot(definition)
+    values['AUTO_PORTAMENTO_EXPORT'] = f'opxy::u32 opxy_auto_portamento_slot() {{ return {slot}; }}\n' if slot else ''
+    priority = definition['resources'].get('notePriority')
+    if priority:
+        count = len(synth_shift(definition)[priority - 9]['mapping']['labels'])
+        values['AUTO_PORTAMENTO_EXPORT'] += (
+            'opxy::u32 opxy_note_priority(const opxy::u32* parameters) { '
+            f'return ((parameters[{priority - 1}] >> 16) * {count}u) >> 15; }}\n')
+    values['NOTE_CALL'] = ('sdk_voice_note::call(*voice, shared, note_velocity[voice - voices]);\n    '
+                           'note_velocity[voice - voices] = 127;\n    ' if kind == 'synth' else '')
     # A synth with a Shift row renders sixteen words: its eight controls, then the row.
     values['PARAMETER_COUNT'] = '2 * opxy::parameter_slots' if synth_shift(definition) else 'opxy::parameter_slots'
     count = definition['resources'].get('modelCount', 0)
@@ -1242,7 +1250,8 @@ def synth_control_row(m):
         titles = ', '.join(json.dumps('' if p.get('absent') else p['label'].lower()) for p in synth_shift(m.definition))
         declarations.append(f'static const char* const {m.prefix}_shift_titles[] = {{{titles}}};')
         declarations.append(f'static const opxy::platform::SynthShift {m.prefix}_shift_row = '
-                            f"{{{tables['count']}, {{{tables['choices']}}}, {{{tables['defaults']}}}, {m.prefix}_shift_titles}};")
+                            f"{{{tables['count']}, {{{tables['choices']}}}, {{{tables['defaults']}}}, "
+                            f"{m.definition['resources'].get('notePriority', 0)}, {m.prefix}_shift_titles}};")
         extra = f', 0, {{1, 1, 1, 1}}, nullptr, {{0, 0, 0, 0}}, &{m.prefix}_shift_row'
     elif own_screen and 'stockShift' in m.definition['resources']:
         # Shift gives these encoders to the stock sampler page (drum_controls_stock.cpp).

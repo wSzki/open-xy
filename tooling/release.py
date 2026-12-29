@@ -14,12 +14,12 @@ Stock files, the kit and the site stay outside every checkout.
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
 from .formats import require
-from .native import STOCK_CONTENT
-from .pipeline import NO_WINDOW, ROOT, add_overwrite_argument, fresh_output
+from .pipeline import NO_WINDOW, ROOT, TOOLCHAIN_HOME, add_overwrite_argument, fresh_output, native_inputs
 
 # The site each deployment publishes, and the branch it comes from (docs/builder.md).
 TARGETS = {'beta': ('staging', ['--env', 'beta']), 'production': ('main', [])}
@@ -48,11 +48,22 @@ def published(source):
 
 def outside_checkouts(path):
     """No folder above the path is a git checkout: firmware and stock content stay out of every one."""
-    path = Path(os.path.abspath(path))
-    return not any((folder / '.git').exists() for folder in (path, *path.parents))
+    given = Path(os.path.abspath(path))
+    return not any((folder / '.git').exists() for candidate in {given, Path(path).resolve()}
+                   for folder in (candidate, *candidate.parents))
+
+
+def kit_inputs(args):
+    """Both the outer release directory and the kit must preserve the build tools."""
+    home = ROOT / TOOLCHAIN_HOME
+    paths = native_inputs(args.toolchain or home / 'bin', args.compiler or home, args.stock_os, args.stock_content)
+    for tool in (args.preview_cxx, args.host_cxx):
+        paths.append(shutil.which(tool) or tool)
+    return paths
 
 
 def main(argv=None):
+    from .native import STOCK_CONTENT
     parser = argparse.ArgumentParser(prog='sdk.py release', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--stock-os', type=Path, required=True)
@@ -74,8 +85,7 @@ def main(argv=None):
             source, _options = TARGETS[args.deploy]
             require(branch() == source, f'Deploy {args.deploy} from {source}; this checkout is on {branch()}')
             require(published(source), f'Deploy exactly origin/{source}: commit, push or pull first')
-        out = fresh_output(args.out, args.overwrite,
-                           [args.stock_os, args.stock_content, *filter(None, (args.toolchain, args.compiler))])
+        out = fresh_output(args.out, args.overwrite, kit_inputs(args))
         python = sys.executable
         run([python, 'sdk.py', 'catalog', 'fetch', '--tags'])
         kit = out / 'kit'

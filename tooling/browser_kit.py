@@ -1,4 +1,4 @@
-"""Export a self-contained browser builder from a freshly verified native build.
+"""Export a standalone browser builder from native objects and a reference link.
 
 Published kits come from the release host after release verification;
 --personal exports one for your own collection on any pinned host. The
@@ -20,6 +20,7 @@ from .formats import require, sha
 from .machines import FIXED_NUMBERS, check_request
 from .pipeline import (ROOT, add_overwrite_argument, child, document, fresh_output, read, require_release_host,
                        resolve_toolchain, tool_paths)
+from .release import kit_inputs, outside_checkouts
 from . import extensions, native, preview, screen, voice_heap
 
 
@@ -241,12 +242,26 @@ def kit_variants(output, tools, compiler, profile, machines, objects, version, d
     return dict(variants, objects=entries)
 
 
-def export(package, output, tools, preview_cxx='clang++', *, stock_catalog, personal=False, compiler=None):
-    profile, machines, definitions = native.configuration(native.package_collection(package))
+def export(package, output, tools, preview_cxx='clang++', *, stock_catalog, personal=False, compiler=None,
+           verified_fit=None):
+    fit = native.browser_reference(package)
+    require(fit == verified_fit, 'Browser source differs from the verified fit')
+    entries = fit['collection'] if fit else native.package_collection(package)
+    profile, machines, definitions = native.configuration(entries)
     refuse_adapter_capabilities(native.extensions_of(machines))
+    data = read(child(package, 'analysis/compile-report.json'))
+    report = json.loads(data)
+    if fit:
+        require(sha(data) == verified_fit['compile_report_sha256'] and
+                sha(read(child(package, 'layout.json'))) == verified_fit['layout_sha256'],
+                'Browser inputs differ from the verified fit')
+        require(fit['requested'] == [m.id for m in machines], 'Browser catalogue differs from its fit analysis')
+    else:
+        native.require_complete(machines, report)
+    require(report['sources'] == native.provenance(machines), 'Browser sources changed since compilation')
     sources = catalog_sources(machines, personal)
     require(sha(stock_catalog) == profile['stock_catalog_sha256'], 'Stock catalog hash mismatch')
-    runtime_members = document(package / 'analysis/compile-report.json').get('runtime', [])
+    runtime_members = report.get('runtime', [])
     owners, services = native.object_owners(machines, profile, runtime_members), native.object_services(machines, profile)
     runtime_names = {native.runtime.object_name(member) for member in runtime_members}
     kit_machines = [machine_entry(m, profile, sources, output, preview_cxx) for m in machines]
@@ -257,6 +272,7 @@ def export(package, output, tools, preview_cxx='clang++', *, stock_catalog, pers
     extension_objects = {'sdk/extension_' + e.id + '.o': e.id for e in native.extensions_of(machines)}
     for name, owner in owners.items():
         data = read(child(package / 'analysis', name))
+        require(sha(data) == report['object_sha256'][name], 'Object differs from the native build: ' + name)
         destination = child(object_dir, name)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
@@ -275,11 +291,12 @@ def export(package, output, tools, preview_cxx='clang++', *, stock_catalog, pers
     # names none of them.
     stock = {key: value for key, value in definitions.items() if key in native.DEFINITIONS}
     stock.update(native.TELEMETRY_DEFINITIONS)
-    # The machines the native package links, whose selection reproduces it.
-    linked = document(package / 'analysis/compile-report.json')['linked']
-    # The release version, as the firmware's boot label shows it.
+    # The reference selection reproduces the checked link. The catalogue
+    # always includes every machine, even when only a subset fits at once.
+    linked = report['linked']
+    version = fit['version'] if fit else native.package_version(package)
     # The SDK revision's own sources, which a machine pack must share (tooling/machine_pack.py).
-    kit = dict(format='opxy-browser-kit/1', version=native.package_version(package), sdk=native.sdk_digest(),
+    kit = dict(format='opxy-browser-kit/1', version=version, sdk=native.sdk_digest(),
                profile=profile,
                profileSource=base64.b64encode(read(ROOT / ('profiles/' + profile['id'] + '.json'))).decode('ascii'),
                definitions=stock, fixed=FIXED_NUMBERS, linked=linked,
@@ -301,16 +318,15 @@ def export(package, output, tools, preview_cxx='clang++', *, stock_catalog, pers
         kit['unitSources'] = chosen_units
     # Its SDK objects as pack machines may need them built (native.kit_variants).
     variants = kit_variants(output, tools, compiler, profile, machines, built, kit['version'], definitions,
-                            document(package / 'analysis/compile-report.json').get('benchmark_sweep', False))
+                            report.get('benchmark_sweep', False))
     if variants:
         kit['variants'] = variants
     kit_path = output / 'kit.json'
     kit_path.write_text(json.dumps(kit, separators=(',', ':')), encoding='utf-8')
     # Reference validation exercises every subset against GNU ld. Failure leaves
     # diagnostics only; no deliverable HTML is emitted.
-    # The native package's layout numbers the selection that reproduces it: the package
-    # numbers its whole collection, so a machine it leaves out can still hold a number
-    # one it links asked for.
+    # Number the reference with the whole catalogue's layout: even a machine
+    # omitted from the reference can still hold a number another asked for.
     subprocess.run(['node', str(ROOT / 'tools/check_browser_kit.mjs'), str(kit_path),
                     str(object_dir), str(tools['ld']), str(tools['objcopy']), str(package / 'layout.json')],
                    cwd=ROOT, check=True)
@@ -436,26 +452,44 @@ def main(argv=None):
         parser.exit(1, 'ERROR: ' + str(error) + '\n')
     try:
         # Refuse an unreviewed machine before the long build, not after it.
-        machines = native.configuration(native.selected_collection(args))[1]
+        entries, keep = native.selected_collection(args)
+        machines = native.configuration(entries)[1]
         refuse_adapter_capabilities(native.extensions_of(machines))
         catalog_sources(machines, args.personal)
         extension_origins(native.extensions_of(machines), args.personal)
-    except ValueError as error:
+        require(outside_checkouts(args.out), 'Keep kit output outside every checkout')
+        keep.extend(native.collection_inputs(machines, args.overwrite))
+        keep.extend(kit_inputs(args))
+        out = fresh_output(args.out, args.overwrite, keep)
+    except (ValueError, OSError) as error:
         parser.exit(1, 'ERROR: ' + str(error) + '\n')
-    out = fresh_output(args.out, args.overwrite, [args.stock_os, args.stock_content, args.toolchain, args.compiler,
-                                                  *(m.root for m in machines)])
     try:
         package = out / 'source'
-        native.build(package, Path(args.toolchain), Path(args.compiler),
-                     Path(args.stock_os), Path(args.stock_content), native.selected_collection(args))
+        _, result = native.build(package, Path(args.toolchain), Path(args.compiler),
+                                 Path(args.stock_os), Path(args.stock_content), entries, browser_fit=True)
+        fit = result['status'] == 'browser-fit-only'
+        if fit:
+            print('Browser fit analysis only; no native package. ' + result['overflow'] +
+                  '. Reference omits: ' + ', '.join(result['omitted']))
         options = []
         for name in ('toolchain', 'compiler', 'stock_os', 'stock_content'):
             options += ['--' + name.replace('_', '-'), str(Path(getattr(args, name)).resolve())]
-        if not args.personal:  # independent rebuild against the reference bytes
-            subprocess.run([sys.executable, str(ROOT / 'sdk.py'), 'check', '--native-package', str(package), *options,
-                            '--host-cxx', args.host_cxx], cwd=ROOT, check=True)
+        if not args.personal:
+            # The full catalogue has already been rebuilt. The release checks
+            # also need a complete package, so use a separate, temporary build.
+            with tempfile.TemporaryDirectory(prefix='kit-check-', dir=out) as work:
+                fixture = package
+                if fit:
+                    selected = native.read_collection(None, [m.root for m in machines if m.id in result['linked']],
+                                                      [e.root for e in native.extensions_of(machines)])
+                    fixture, _ = native.build(Path(work) / 'reference', args.toolchain, args.compiler,
+                                              args.stock_os, args.stock_content, selected,
+                                              native.read_layout(package / 'layout.json', build=True))
+                subprocess.run([sys.executable, str(ROOT / 'sdk.py'), 'check', '--native-package', str(fixture), *options,
+                                '--host-cxx', args.host_cxx], cwd=ROOT, check=True)
         kit = export(package, out, tool_paths(args.toolchain), args.preview_cxx, compiler=Path(args.compiler),
-               stock_catalog=read(Path(args.stock_content) / 'op1_factory.json'), personal=args.personal)
+                     stock_catalog=read(Path(args.stock_content) / 'op1_factory.json'), personal=args.personal,
+                     verified_fit=result if fit else None)
         # Validate firmware and content output against the independent Python writer.
         subprocess.run([sys.executable, str(ROOT / 'tools/check_browser_firmware.py'), str(out),
                         args.stock_os, args.stock_content], cwd=ROOT, check=True)

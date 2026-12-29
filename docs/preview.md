@@ -125,6 +125,12 @@ The SDK-owned AudioWorklet transport accepts `{type: 'parameters', value}`
 `{type: 'panic'}`. It reports readiness/layout or an error. Contributors use the
 C++ callbacks; they do not implement this transport themselves.
 
+For synths the runner quantizes velocity to 1..127. If the ABI-1 module has
+`opxy_note(state, velocity)`, the runner calls it before `opxy_start(state)`.
+This primes one onset. The engine's optional `note` callback runs immediately
+before `start`, with 127 when no velocity was supplied. Held-key AUTO retunes
+change pitch without another onset. The workbench keyboard supplies 0.8.
+
 Preview modules expose ABI version 1, compiled state/buffer sizes, static voice
 addresses and lifecycle/render exports, and `opxy_preview_model`, the model a
 kit's renders play (other modules ignore it). A kit's module also exports `opxy_drum_defaults(key)`

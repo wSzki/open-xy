@@ -26,10 +26,18 @@ struct Shared { unsigned releases, destroys, last_owner; };
 '''
 ENGINE = '''#include "core.h"
 namespace probe {
-void initialize(Voice& v, Shared&, unsigned owner) { v.owner=owner; v.starts=v.releases=v.destroys=0; }
+static unsigned leases;
+extern "C" unsigned probe_leases() { return leases; }
+void initialize(Voice& v, Shared&, unsigned owner) {
+    if (v.owner || v.starts || v.releases || v.destroys) __builtin_trap();
+    v.owner=owner; ++leases;
+}
 void start(Voice& v, Shared&, unsigned) { ++v.starts; }
 void release(Voice& v, Shared& s, unsigned owner) { ++v.releases; ++s.releases; s.last_owner=owner; }
-void destroy(Voice& v, Shared& s, unsigned owner) { ++v.destroys; ++s.destroys; s.last_owner=owner; }
+void destroy(Voice& v, Shared& s, unsigned owner) {
+    if (v.owner!=owner || v.destroys || !leases) __builtin_trap();
+    ++v.destroys; ++s.destroys; s.last_owner=owner; --leases;
+}
 void render(Voice& v, Shared&, unsigned, opxy::Output out, opxy::Parameters, opxy::Pitch) {
     for (unsigned i=0;i<64;++i) out[i]=v.releases ? 100 : 1000;
 }
@@ -43,16 +51,16 @@ int main() {
     const void* const* table=*static_cast<const void* const* const*>(h);
     auto off=reinterpret_cast<int(*)(void*)>(const_cast<void*>(table[7]));
     off(h); if (shared.releases) return 1;
-    probe_start(h); off(h);
+    probe_start(h, 60u, 100u); off(h);
     if (shared.releases!=1 || shared.last_owner!=1 || held(static_cast<Handle*>(h))->voice.releases!=1) return 2;
     reinterpret_cast<void(*)()>(const_cast<void*>(table[5]))();
     if (shared.releases!=1) return 3;
-    probe_start(h); if (held(static_cast<Handle*>(h))->voice.starts!=2 || shared.destroys) return 4;
+    probe_start(h, 60u, 40u); if (held(static_cast<Handle*>(h))->voice.starts!=2 || shared.destroys) return 4;
     off(h); if (shared.releases!=2) return 5;
-    probe_start(other);
+    probe_start(other, 61u, 50u);
     opxy::i32 output[64], parameters[8]={};
     probe_render(h,output,parameters); probe_render(other,output,parameters);
-    void* waiting=probe_factory(2); probe_start(waiting);
+    void* waiting=probe_factory(2); probe_start(waiting, 62u, 60u);
     Slot* taken=pending(static_cast<Handle*>(waiting)); if (!taken) return 6;
     void* previous=&handles[taken->owner-1];
     off(waiting); if (shared.releases!=2) return 7;
@@ -106,6 +114,38 @@ class SynthRelease(unittest.TestCase):
             self.assertNotIn('probe::release',preview)
 
     @unittest.skipUnless(HOST_CXX,'Host C++ compiler required')
+    def test_preview_clears_only_declared_prefix_on_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            (p/'core.h').write_text(CORE.replace('struct Voice {',
+                'struct Voice { static constexpr unsigned zeroed_bytes=12;'))
+            (p/'engine.cpp').write_text('''#include "core.h"
+namespace probe {
+void initialize(Voice& v, Shared&, unsigned owner) { v.owner=owner; }
+void start(Voice& v, Shared&, unsigned) { ++v.starts; }
+void release(Voice& v, Shared&, unsigned) { ++v.releases; }
+void destroy(Voice& v, Shared&, unsigned) { v.destroys=0x5a5a5a5a; }
+void render(Voice&, Shared&, unsigned, opxy::Output out, opxy::Parameters, opxy::Pitch) {
+    for (unsigned i=0;i<64;++i) out[i]=0;
+}
+}
+''')
+            generate_voice_preview(p,definition())
+            (p/'check.cpp').write_text('''#include "voice_preview.cpp"
+int main() {
+    auto* v=opxy_voice_state(0);
+    opxy_initialize(v); opxy_start(v); opxy_release(v); opxy_destroy(v);
+    opxy_initialize(v); opxy_start(v);
+    if (v->starts!=1 || v->releases!=0 || v->destroys!=0x5a5a5a5a) return 1;
+    opxy_destroy(v);
+}
+''')
+            binary=p/('check.exe' if os.name=='nt' else 'check')
+            self.run_command([HOST_CXX,'-std=c++11','-O2','-Wall','-Werror','-Wno-unused',
+                              '-I'+str(ROOT),'-I'+str(ROOT/'sdk/include'),p/'check.cpp','-o',binary])
+            self.run_command([binary])
+
+    @unittest.skipUnless(HOST_CXX,'Host C++ compiler required')
     def test_native_slot7_and_host_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)
@@ -117,7 +157,7 @@ class SynthRelease(unittest.TestCase):
                 (p/(name+'.cpp')).write_text(source)
                 binary=p/(name+('.exe' if os.name=='nt' else ''))
                 self.run_command([HOST_CXX,'-std=c++11','-O2','-Wall','-Werror','-Wno-unused',
-                    '-I'+str(ROOT/'sdk/include'),'-I'+str(ROOT/'sdk/platform/opxy-1.2.1'),p/(name+'.cpp'),'-o',binary])
+                    '-I'+str(ROOT),'-I'+str(ROOT/'sdk/include'),'-I'+str(ROOT/'sdk/platform/opxy-1.2.1'),p/(name+'.cpp'),'-o',binary])
                 self.run_command([binary])
 
     @unittest.skipUnless(shutil.which(WASM_CXX) and shutil.which('node'),'WASM compiler and Node required')
@@ -128,9 +168,9 @@ class SynthRelease(unittest.TestCase):
             (p/'engine.cpp').write_text(ENGINE)
             source=generate_voice_preview(p,definition())
             binary=p/'engine.wasm'
-            for exports in (VOICE_EXPORTS,tuple(x for x in VOICE_EXPORTS if x!='opxy_release')):
-                self.run_command([WASM_CXX,*FLAGS,'-I'+str(ROOT/'sdk/include'),source,
-                    ROOT/'sdk/platform/blackfin/memory.cpp','-o',binary,'-Wl,--no-entry',
+            for exports in (VOICE_EXPORTS,tuple(x for x in VOICE_EXPORTS if x not in ('opxy_release','opxy_note'))):
+                self.run_command([WASM_CXX,*FLAGS,'-I'+str(ROOT),'-I'+str(ROOT/'sdk/include'),source,
+                    ROOT/'sdk/platform/blackfin/memory.cpp','-o',binary,'-Wl,--no-entry','-Wl,--export=probe_leases',
                     '-Wl,-z,stack-size=16384',f'-Wl,--initial-memory={MEMORY}',f'-Wl,--max-memory={MEMORY}',
                     *('-Wl,--export='+x for x in exports)])
                 self.run_command(['node',ROOT/'tools/check_synth_release.mjs',binary,

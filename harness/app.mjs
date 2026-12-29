@@ -33,11 +33,8 @@ const renderScreen = (...args) => renderBase(...args, controls, shown, scene?.he
 const $ = id => document.getElementById(id);
 // A synth's Shift row (SDK 1.13): its present entries, each under page i >> 2, position i & 3.
 const shiftControls = controls.shift.map((p, i) => ({ p, i })).filter(({ p }) => !p.absent);
-const controlId = id => {
-  if (!customPreview) return id;
-  const main = parameters.findIndex(p => p.id === id);
-  return `custom-control-${main >= 0 ? main : 8 + controls.shift.findIndex(p => p.id === id)}`;
-};
+// Parameter IDs belong to patches, not the document's ID namespace.
+const sliders = [];
 // Whether the preview shows the Shift row, as holding Shift does on the device: from an
 // edit of one of its entries until a control of the page is edited, or while the
 // Shift button is on.
@@ -84,25 +81,27 @@ function playbackStatus() {
 }
 
 function addControl(param, position, label, edited, slot = null) {
-  const id = controlId(param.id);
+  const id = `control-${sliders.length}`;
   const item = document.createElement('div');
   item.className = 'control';
   item.dataset.controlPosition = position + 1;
   item.innerHTML = `<label for="${id}">${label}</label><svg id="knob-${id}" class="dial" viewBox="0 0 60 60" role="slider" tabindex="0" aria-label="${label} knob" aria-valuemin="0" aria-valuemax="1" aria-orientation="vertical"><title>Drag up or down to adjust. Hold Shift for fine control.</title><circle class="dial-ring" cx="30" cy="30" r="27"/><circle class="dial-cap" cx="30" cy="30" r="18"/><line id="dial-${id}" x1="30" y1="16" x2="30" y2="23"/></svg><output id="value-${id}" for="${id}"></output><input id="${id}" type="range" min="0" max="1" step="0.001" aria-label="${label}">`;
   $('controls').append(item);
+  const input = item.querySelector('input'), knob = item.querySelector('svg');
+  sliders.push({param, input, knob, dial:knob.querySelector('line'), output:item.querySelector('output')});
   // A physical gesture on the control: the display's encoder activity and last control touched.
   const gesture = event => {
     if (slot !== null) display?.controlInteraction(0, position, slot, parameterWords()[slot], event);
     return encoderActivity.record(position, event);
   };
-  for (const type of ['pointerdown', 'keydown']) $(id).addEventListener(type, event => { if (gesture(event)) draw(); });
-  $(id).addEventListener('input', event => {
+  for (const type of ['pointerdown', 'keydown']) input.addEventListener(type, event => { if (gesture(event)) draw(); });
+  input.addEventListener('input', event => {
     values[param.id] = Number(event.target.value);
     edited();
     gesture(event);
     update();
   });
-  bindKnob($(`knob-${id}`), $(id), event => { if (gesture(event)) draw(); });
+  bindKnob(knob, input, event => { if (gesture(event)) draw(); });
 }
 for (const [i, param] of parameters.entries()) {
   addControl(param, positions[i], param.label, () => {
@@ -227,14 +226,14 @@ const graphicsSelect = createGraphicsSelector(next => {
 
 let preview;
 function update() {
-  for (const p of [...parameters, ...shiftControls.map(({ p }) => p)]) {
-    const id = controlId(p.id);
-    $(id).value = values[p.id];
-    $(id).setAttribute('aria-valuetext', displayValue(p.id, values));
-    $(`knob-${id}`).setAttribute('aria-valuenow', values[p.id]);
-    $(`knob-${id}`).setAttribute('aria-valuetext', displayValue(p.id, values));
-    $(`value-${id}`).textContent = displayValue(p.id, values);
-    $(`dial-${id}`).setAttribute('transform', `rotate(${-135 + 270 * values[p.id]} 30 30)`);
+  for (const {param, input, knob, output, dial} of sliders) {
+    const value = values[param.id], text = displayValue(param.id, values);
+    input.value = value;
+    input.setAttribute('aria-valuetext', text);
+    knob.setAttribute('aria-valuenow', value);
+    knob.setAttribute('aria-valuetext', text);
+    output.textContent = text;
+    dial.setAttribute('transform', `rotate(${-135 + 270 * value} 30 30)`);
   }
   for (const button of $('presets').children) {
     button.setAttribute('aria-pressed', String(parameters.every(p => presets[button.textContent][p.id] === values[p.id])));

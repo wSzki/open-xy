@@ -65,8 +65,9 @@ extern "C" {
 static const platform::PlayerEntry sdk_players_rows[]={{nullptr}};
 const platform::PlayerEntry* sdk_players = sdk_players_rows;
 u32 sdk_player_count =0;
-u32 (*sdk_screen_substitute)(u32)=nullptr;
-void (*sdk_player_press)(u32)=nullptr;
+// Match the assembly labels declared in the separately compiled players.cpp.
+u32 (*sdk_screen_substitute)(u32) __asm__("sdk_screen_substitute")=nullptr;
+void (*sdk_player_press)(u32) __asm__("sdk_player_press")=nullptr;
 void sdk_machine_tables() __asm__("sdk_machine_tables");
 void sdk_machine_tables() {}
 // The compositor's step (screen_order.cpp.in), which the track instrument's entry goes on to.
@@ -99,10 +100,12 @@ int main() {
     for(u32 t=0;t<8;++t) require(kind(t)==expected[t]);
     require(engine_calls==8 && predicate_calls==8);   // reading Controls asks stock nothing
     // The rest of Controls is players.cpp's, Shift as its substitute publishes it.
+    require(platform::register_player_page(nullptr,nullptr)==0);
+    require(sdk_screen_substitute==&sdk_player_substitute && sdk_player_press);
     values[3]=0x12345678;
     require(on(0).value[3]==0x12345678 && on(0).lowest_key==53 && on(0).bpm_x10==1200 && on(0).shift==0);
     fake_shift=true;
-    require(sdk_player_substitute(10)==0 && on(0).shift==1 && on(0).instrument==player::DrumInstrument);
+    require(sdk_screen_substitute(10)==0 && on(0).shift==1 && on(0).instrument==player::DrumInstrument);
     require(engine_calls==8 && predicate_calls==8);   // players.cpp asks stock nothing about it
 
     // A track changing its instrument: the callbacks see the old kind until the next

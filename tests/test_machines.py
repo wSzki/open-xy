@@ -441,6 +441,94 @@ class OutsideMachines(unittest.TestCase):
         self.numberless(self.folder, sdk='1.9')
         self.assertEqual(machines.machine_at(self.folder).id, 'fmcopy')
 
+    def test_auto_portamento_requires_sdk_1_33_even_for_an_older_source_folder(self):
+        path = self.folder / 'definition.json'
+        definition = json.loads(path.read_text(encoding='utf-8'))
+        self.numberless(self.folder, sdk='1.32')
+        self.assertNotIn('autoPortamento', machines.machine_at(self.folder).definition['resources'])
+        definition['resources']['autoPortamento'] = 4
+        path.write_text(json.dumps(definition), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'autoPortamento.*1\\.33'):
+            machines.machine_at(self.folder)
+        self.numberless(self.folder, sdk='1.33')
+        self.assertEqual(machines.machine_at(self.folder).definition['resources']['autoPortamento'], 4)
+
+    def test_note_priority_requires_an_auto_synth_and_a_shift_enum(self):
+        from tooling.definitions import validate_definition
+        definition = copy.deepcopy(fixture('probeshift').definition)
+        resources = definition['resources']
+        resources['notePriority'] = 11
+        with self.assertRaisesRegex(ValueError, 'notePriority'):
+            validate_definition(definition, 'synth')
+        resources['autoPortamento'] = 8
+        validate_definition(definition, 'synth')
+        for slot in (0, 8, 9, 14, 17):
+            resources['notePriority'] = slot
+            with self.subTest(slot=slot), self.assertRaisesRegex(ValueError, 'notePriority'):
+                validate_definition(definition, 'synth')
+
+    def test_auto_portamento_names_a_usable_normal_or_shift_synth_slot(self):
+        from tooling.definitions import validate_definition
+        definition = copy.deepcopy(fixture('probeshift').definition)
+        for invalid in (0, -1, 17, True, 4.5, '4', None):
+            definition['resources']['autoPortamento'] = invalid
+            with self.subTest(slot=invalid), self.assertRaisesRegex(ValueError, 'autoPortamento|must be integers'):
+                validate_definition(definition, 'synth')
+        # A normal alternate is allowed inside the declared control count.
+        definition['resources']['autoPortamento'] = 8
+        validate_definition(definition, 'synth')
+        normal = copy.deepcopy(fixture('probesynth').definition)
+        for slot in (5, 8):
+            normal['resources']['autoPortamento'] = slot
+            with self.subTest(normal_slot=slot), self.assertRaisesRegex(ValueError, 'autoPortamento'):
+                validate_definition(normal, 'synth')
+        # Slots 9..16 name the Shift row's continuous amounts, entry by entry.
+        # probeshift's entries are noise, drift, octave (enum), lowcut, slide,
+        # gap (absent), ratio and balance.
+        for slot in (9, 10, 12, 13, 15, 16):
+            definition['resources']['autoPortamento'] = slot
+            with self.subTest(shift_slot=slot):
+                validate_definition(definition, 'synth')
+        for slot in (11, 14):
+            definition['resources']['autoPortamento'] = slot
+            with self.subTest(shift_non_amount=slot), self.assertRaisesRegex(ValueError, 'usable continuous'):
+                validate_definition(definition, 'synth')
+        # Shift slots must stay inside the declared row and need the row to exist.
+        short = copy.deepcopy(definition)
+        short['shift'] = short['shift'][:4]
+        short['presets'] = {}  # The fixture presets also set entries in the removed half.
+        short['resources']['autoPortamento'] = 13
+        with self.assertRaisesRegex(ValueError, 'autoPortamento'):
+            validate_definition(short, 'synth')
+        short['resources']['autoPortamento'] = 12
+        validate_definition(short, 'synth')
+        del short['shift']
+        short['resources']['autoPortamento'] = 9
+        with self.assertRaisesRegex(ValueError, 'autoPortamento'):
+            validate_definition(short, 'synth')
+        # Old validation: an absent, enum or division normal control is still refused.
+        for changes in (dict(absent=True, label=''), dict(display='division'),
+                        dict(display='enum', mapping=dict(kind='enum', labels=['Off', 'On']))):
+            invalid = copy.deepcopy(definition)
+            invalid['resources']['autoPortamento'] = 8
+            invalid['parameters'][7].update(changes)
+            with self.subTest(control=changes), self.assertRaisesRegex(ValueError, 'usable continuous'):
+                validate_definition(invalid, 'synth')
+        # Shift entries are held to the same usable-continuous contract.
+        for changes in (dict(absent=True, label=''), dict(display='division'),
+                        dict(display='enum', mapping=dict(kind='enum', labels=['Off', 'On']))):
+            invalid = copy.deepcopy(definition)
+            invalid['resources']['autoPortamento'] = 9
+            invalid['shift'][0].update(changes)
+            with self.subTest(shift_control=changes), self.assertRaisesRegex(ValueError, 'usable continuous'):
+                validate_definition(invalid, 'synth')
+        for name in ('probefx', 'probekit23', 'probesample', 'probepads'):
+            m = fixture(name)
+            invalid = copy.deepcopy(m.definition)
+            invalid['resources']['autoPortamento'] = 1
+            with self.subTest(kind=m.kind), self.assertRaisesRegex(ValueError, 'resources'):
+                validate_definition(invalid, m.kind)
+
     def test_a_drum_kits_pad_mix_needs_the_sdk_that_adds_it(self):
         path = self.folder / 'definition.json'
         definition = json.loads(path.read_text(encoding='utf-8'))

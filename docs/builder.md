@@ -21,6 +21,29 @@ still requires device permission, and the notice must be acknowledged on each
 load. Writing the boot partition and rebooting remain physical device actions.
 The compact completion screen shows those remaining actions in one line.
 
+## Direct USB copies and recovery
+
+Wait for any machine pack import to finish before you build or copy.
+Choosing a pack discards the previous download. If the build changes during
+a copy, the builder stops and tries to restore the original files.
+
+If files need replacement, the builder lists them and asks for your consent.
+It requires persistent browser storage and checks the saved backups before it
+changes the device. If the browser denies storage or cannot verify a backup,
+the builder sends no files. Do not clear this site's data.
+
+**If a copy stops and the builder cannot restore the files, do not flash or retry.**
+
+1. In the same browser profile and site, select **Check for an interrupted USB copy**.
+2. Save `transfer.json` and the private backups outside the SDK.
+3. Use Field Kit or OpenMTP to restore each original to its listed path on the original OP-XY. Restore `os.ldr` last.
+4. Remove a new file only if its SHA-256 matches `transfer.json`. Leave unknown files and folders alone.
+5. Quit the transfer app. Select **Check restored files** for a read-only check.
+
+The builder keeps the backups and blocks another direct copy until the USB
+serial number and all original file states match. If either serial number is
+missing, matching files alone cannot identify the device. Keep the backups.
+
 ## MTP troubleshooting on macOS
 
 Select **I’m having trouble connecting to MTP** in either the OS-copy guide or

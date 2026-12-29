@@ -158,8 +158,8 @@ class BrowserKitExport(unittest.TestCase):
     def test_a_site_kit_takes_a_pack_needing_its_variants_as_a_native_kit(self):
         # A site with a synth, a player and a kit of earlier SDKs carries what a pack of a player
         # reading its track instrument, kits with the drum-kit controls and modelEdit, and a synth
-        # reading the last control touched needs: the services' units and its SDK objects built so. Imported, every selection links as a kit exported with all of them does;
-        # without the pack, the site's own build is unchanged.
+        # reading the last control touched and using auto portamento need. Imported, every selection
+        # links as a kit exported with all of them does; without the pack, the site is unchanged.
         from test_machine_pack import ci_synth_folder
         from tooling import machine_pack, native
         work = self.work()
@@ -169,12 +169,13 @@ class BrowserKitExport(unittest.TestCase):
         pack = (FIXTURES / 'probepads', FIXTURES / 'probekit23', FIXTURES / 'probekit25', work / 'probeci')
         site_dir = self.export(*site)
         kit = json.loads((site_dir / 'kit.json').read_text(encoding='utf-8'))
-        self.assertEqual(kit['variants']['build'], dict(services=['amp_envelope', 'kit_controls', 'played_pad',
-                                                                  'track_instrument'],
+        self.assertEqual(kit['variants']['build'], dict(services=['amp_envelope', 'autoPortamento', 'kit_controls',
+                                                                  'played_pad', 'track_instrument'],
                                                         defines=[d for d in native.DEFINE_ORDER if d in native.VARIANT_DEFINES], headers=['control_interaction']))
         built = {o['name'] for o in kit['variants']['objects']}
         self.assertTrue({'sdk/synth_controls.o', 'sdk/drum_kit_controls.o', 'sdk/drum_amp_envelope.o',
-                         'sdk/drum_trigger.o', 'sdk/track_instrument.o', 'sdk/track_instrument_hooks.o'} <= built, built)
+                         'sdk/drum_trigger.o', 'sdk/track_instrument.o', 'sdk/track_instrument_hooks.o',
+                         'sdk/auto_portamento.o', 'sdk/auto_portamento_hooks.o'} <= built, built)
         # Neither the players' bridge nor any machine's own object has a variant.
         self.assertFalse(built & {'sdk/players.o', 'probeplayer/player_object.o'}, built)
         self.assertTrue(all(o['owner'] is None for o in kit['variants']['objects']))

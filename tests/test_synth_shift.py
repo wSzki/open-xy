@@ -271,7 +271,6 @@ class Generation(unittest.TestCase):
         self.assertIn('static const opxy::u8 kShiftTops[8] = {100, 100, 4, 100, 100, 0, 100, 100};', text)
         self.assertIn('static const opxy::u32 kShiftBuckets[8] = {0u, 0u, 429496729u, 0u, 0u, 0u, 0u, 0u};', text)
         self.assertIn('        opxy::i32 controls[2 * opxy::parameter_slots];\n', text)
-        self.assertIn('        shift_words(parameters, controls + opxy::parameter_slots, shift_kept[slot - voices]);\n', text)
         # A synth without a row keeps its adapter as before.
         self.assertNotIn('shift', plain.lower().replace('shifted', ''))
         self.assertIn('        const opxy::i32* controls = parameters;\n', plain)
@@ -280,7 +279,6 @@ class Generation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             text = adapters.generate_voice(Path(directory), fixture('probeshift'), sweep=True).read_text()
         self.assertIn('const opxy::i32* stock_controls = swept ? swept : parameters;', text)
-        self.assertIn('shift_words(parameters, controls + opxy::parameter_slots, shift_kept[slot - voices]);', text)
 
     def test_the_control_table_describes_the_row(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -288,7 +286,7 @@ class Generation(unittest.TestCase):
         self.assertIn('static const char* const probeshift_shift_titles[] = '
                       '{"noise", "drift", "octave", "lowcut", "slide", "", "ratio", "balance"};', table)
         self.assertIn('static const opxy::platform::SynthShift probeshift_shift_row = '
-                      '{8, {0, 0, 5, 0, 0, 1, 0, 0}, {0, 25, 2, 0, 0, 0, 50, 50}, probeshift_shift_titles};', table)
+                      '{8, {0, 0, 5, 0, 0, 1, 0, 0}, {0, 25, 2, 0, 0, 0, 50, 50}, 0, probeshift_shift_titles};', table)
         self.assertIn('probeshift_format, false, true, 0, 0, 0, {1, 1, 1, 1}, nullptr, {0, 0, 0, 0}, &probeshift_shift_row},', table)
         # Entries caption as slots 8..15; the absent one (13) has no caption.
         format_ = table[table.index('static bool probeshift_format'):table.index('static bool probesynth_format')]

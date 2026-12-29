@@ -18,10 +18,8 @@ const manifest = await (await fetch(preview + '/preview/manifest.json')).json();
 // Expectations come from the served definition; nothing here names a machine.
 const engineId = manifest.engine;
 const controls = createControls(structuredClone(manifest.definition));
-const custom = manifest.kind === 'cpp-browser-custom-preview';
-const controlId = (id, i) => custom ? `custom-control-${i}` : id;
 const first = controls.parameters[0];
-const firstId = controlId(first.id, 0);
+const firstId = 'control-0';
 const shown = id => evaluate(`document.getElementById(${JSON.stringify('value-' + id)}).textContent`);
 const target = await (await fetch(`${endpoint}/json/new?about:blank`, { method: 'PUT' })).json();
 const socket = new WebSocket(target.webSocketDebuggerUrl);
@@ -51,6 +49,9 @@ async function evaluate(expression) {
 }
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function click(id) {
+  const { root } = await command('DOM.getDocument', { depth: 0 });
+  const { nodeId } = await command('DOM.querySelector', { nodeId: root.nodeId, selector: `#${id}` });
+  await command('DOM.scrollIntoViewIfNeeded', { nodeId });
   const point = await evaluate(`(() => { const r = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect(); return {x:r.x+r.width/2,y:r.y+r.height/2}; })()`);
   await command('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
   await command('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
@@ -76,8 +77,18 @@ try {
   await click('audio');
   assert.equal(await evaluate('machineLab.getStatus().muted'), false);
   assert.equal(await evaluate('machineLab.getStatus().audio'), 'off');
+  assert.equal(await evaluate('document.querySelectorAll("#controls").length'), 1);
   for (const [i, p] of controls.parameters.entries()) {
-    assert.equal(await shown(controlId(p.id, i)), controls.displayValue(p.id, controls.defaults()));
+    assert.equal(await shown(`control-${i}`), controls.displayValue(p.id, controls.defaults()));
+  }
+  if (controls.parameters.length > 1) {
+    const second = controls.parameters[1], before = await evaluate('machineLab.getPatch().parameters');
+    const key = before[second.id] === 1 ? 'Home' : 'End';
+    await evaluate('document.getElementById("control-1").focus()');
+    for (const type of ['keyDown', 'keyUp']) await command('Input.dispatchKeyEvent', {type, key, code:key});
+    assert.deepEqual(await evaluate('machineLab.getPatch().parameters'),
+      {...before, [second.id]:key === 'End' ? 1 : 0}, 'Editing a slider changed another control');
+    await click('reset');
   }
   if (manifest.definition.resources?.display?.encoderActivity === 1) {
     await evaluate(`(async () => {

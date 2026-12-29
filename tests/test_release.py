@@ -45,6 +45,20 @@ class Release(unittest.TestCase):
                                                    *(['--env', 'beta'] if target == 'beta' else []), *flags])
                     self.assertEqual(run.call_args_list[3].kwargs['env']['OPEN_XY_KIT'], str(out / 'kit/kit.json'))
 
+    def test_release_does_not_remove_its_compiler(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'previous'
+            out.mkdir()
+            tool = out / 'cxx'
+            tool.write_bytes(b'original')
+            with mock.patch.object(release, 'run') as run, redirect_stderr(io.StringIO()) as error:
+                code = release.main(['--stock-os', 'os.ldr', '--out', str(out), '--overwrite',
+                                     '--preview-cxx', str(tool)])
+                self.assertEqual(code, 1)
+                self.assertIn('Output overlaps an input', error.getvalue())
+                self.assertEqual(tool.read_bytes(), b'original')
+                run.assert_not_called()
+
     def test_dry_runs_name_a_deployment_and_output_stays_outside_checkouts(self):
         with mock.patch.object(release, 'run') as run, redirect_stderr(io.StringIO()) as error:
             self.assertEqual(release.main(['--stock-os', 'os.ldr', '--stock-content', 'content', '--dry-run',

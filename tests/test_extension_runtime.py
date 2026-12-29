@@ -47,11 +47,11 @@ class KeyQueueHook(unittest.TestCase):
 
 @unittest.skipUnless(HOST_CXX, 'No working host C++ compiler (set OPXY_TEST_HOST_CXX)')
 class Runtime(unittest.TestCase):
-    def run_fixture(self, name, prepare=None):
+    def run_fixture(self, name, prepare=None, includes=()):
         with tempfile.TemporaryDirectory(prefix='extension-test-') as folder:
             if prepare:
                 prepare(Path(folder))
-            build_and_run(self, ROOT / 'tests/fixtures' / (name + '.cpp'), folder)
+            build_and_run(self, ROOT / 'tests/fixtures' / (name + '.cpp'), folder, includes)
 
     def test_double_tap_without_holds_chords_or_repeats(self):
         self.run_fixture('double_tap')
@@ -83,4 +83,4 @@ class Runtime(unittest.TestCase):
             probe = extension_at(PROBE)
             generate_collection(folder, [probe])
             generate_extension(folder, probe)
-        self.run_fixture('extension_stock', prepare)
+        self.run_fixture('extension_stock', prepare, (PROBE,))

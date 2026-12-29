@@ -301,10 +301,7 @@ opxy::u32 sdk_voice_ticks() { return 0; }
 static unsigned interleaved;
 // Taking the lock, this caller finds the other caller has reserved in between.
 static void racing_lock() {
-    if (interleaved++ == 0) {
-        const opxy::platform::voice_heap::Heap other = {stock_gui_role, host_exists, host_lock, host_allocate, host_unlock};
-        voice_arena.reserve(other);
-    }
+    if (interleaved++ == 0) voice_arena.reserve(host_heap);
     ++heap_locks;
 }
 int main() {
@@ -349,9 +346,11 @@ static void nothing() {}
 static void* refuse(opxy::u32) { ++refusals; return nullptr; }
 static const opxy::platform::voice_heap::Heap refusing = {stock_gui_role, exists, nothing, refuse, nothing};
 typedef int (*Method)(void*);
+typedef int (*Start)(void*, opxy::u32, opxy::u32);
 typedef int (*Render)(void*, opxy::i32*, const opxy::i32*);
 static int method(void* handle, unsigned entry) {
     const void* const* table = *static_cast<const void* const* const*>(handle);
+    if (entry == 4) return reinterpret_cast<Start>(const_cast<void*>(table[4]))(handle, 60u, 100u);
     return reinterpret_cast<Method>(const_cast<void*>(table[entry]))(handle);
 }
 // Notes on many indices, rendered for blocks: every output word silent, no voice owned.
@@ -398,7 +397,7 @@ int main() {
 opxy::u32 sdk_synth_title_slot(opxy::u32, opxy::u32 index) { return index; }
 unsigned long long cycles = 1ull << 40;
 opxy::u32 sdk_voice_ticks() { return static_cast<opxy::u32>(cycles >> 17); }
-typedef int (*Method)(void*);
+typedef int (*Start)(void*, opxy::u32, opxy::u32);
 typedef int (*Render)(void*, opxy::i32*, const opxy::i32*);
 int main() {
     if (heap_reserved != 1) return 1;
@@ -414,7 +413,7 @@ int main() {
             sounding[count++] = index;
             handle[index] = voiceheap_factory(index);
             const void* const* table = *static_cast<const void* const* const*>(handle[index]);
-            reinterpret_cast<Method>(const_cast<void*>(table[4]))(handle[index]);
+            reinterpret_cast<Start>(const_cast<void*>(table[4]))(handle[index], 60u, 100u);
         }
         for (unsigned i = 0; i < count; ++i) {
             opxy::i32 output[64];

@@ -77,8 +77,8 @@ class Services(unittest.TestCase):
             with self.subTest(value=invalid), self.assertRaises(ValueError):
                 check_patch_boundaries(bad, len(bad['patches']))
         bad = copy.deepcopy(profile)
-        bad['patches'][0]['profiling'] = False  # fixed edits may never be optional
-        with self.assertRaises(ValueError):
+        next(p for p in bad['patches'] if p['kind'] == 'heap')['profiling'] = False
+        with self.assertRaisesRegex(ValueError, 'Invalid profiling hook'):
             check_patch_boundaries(bad, len(bad['patches']))
 
     def test_only_machines_that_use_a_service_link_and_patch_it(self):
@@ -104,8 +104,8 @@ class Services(unittest.TestCase):
         # no extension a Drumline page, Sample Studio or a master processor (nor the master bus's
         # shared handler, only for a collection with both), no settings extension a CPU capability, and their kit declares
         # an SDK before 1.21 (no played-pad snapshot) and none of the drum-kit controls:
-        # those services stay off, a player's track instrument with them. None includes the
-        # sample kernel's header, so no unit tied to a header is linked either.
+        # those services stay off, a player's track instrument and a synth's portamento with them.
+        # None includes the sample kernel's header, so no unit tied to a header is linked either.
         units = [u for u in native.SDK_UNITS if u not in native.UNIT_HEADERS]
         self.assertIn('sample_kernel', native.SDK_UNITS)
         self.assertNotIn('sample_kernel', units)
@@ -113,11 +113,12 @@ class Services(unittest.TestCase):
                                           ('control', 'aux', 'players', 'master_filter', 'mixer', 'drum_sends', 'track_stage', 'drum_locks',
                                            'drumline', 'synth_shift', 'played_pad', 'idle', 'block_trims',
                                            'output_slack', 'kit_controls', 'amp_envelope', 'device_identity',
-                                           'telemetry', 'sample_studio', 'master_bus', 'track_instrument')])
+                                           'telemetry', 'sample_studio', 'master_bus', 'track_instrument', 'autoPortamento')])
         self.assertEqual(active_services(profile, ['drum', 'kitControls']), {'samples', 'octaves', 'drums', 'kit_controls'})
         self.assertEqual(active_services(profile, ['drum', 'kitControls', 'ampEnvelope']),
                          {'samples', 'octaves', 'drums', 'kit_controls', 'amp_envelope'})
         self.assertEqual(active_services(profile, ['synth', 'audioTransport']), {'telemetry'})
+        self.assertEqual(active_services(profile, ['synth', 'autoPortamento']), {'autoPortamento'})
         self.assertEqual(active_services(profile, ['drum', 'padMix']), {'samples', 'octaves', 'drums', 'mixer', 'drum_sends', 'track_call', 'drum_locks'})
         self.assertEqual(active_services(profile, ['drum', 'hidePages', 'padMix']),
                          {'samples', 'octaves', 'drums', 'mixer', 'drum_sends', 'track_call', 'drum_locks', 'control'})
@@ -135,7 +136,8 @@ class Services(unittest.TestCase):
         self.assertEqual(steps(paged), [u for u in units if native.UNIT_SERVICES.get(u) not in
                                         ('control', 'aux', 'players', 'master_filter', 'track_stage', 'synth_shift', 'played_pad',
                                          'idle', 'block_trims', 'output_slack', 'kit_controls', 'amp_envelope',
-                                         'device_identity', 'telemetry', 'sample_studio', 'master_bus', 'track_instrument')])
+                                         'device_identity', 'telemetry', 'sample_studio', 'master_bus', 'track_instrument',
+                                         'autoPortamento')])
         self.assertEqual(native.subset(paged, paged[:1]).extensions, (page,))
         without = [m for m in machines if m.kind not in ('sample', 'drum')]  # nor any extension
         self.assertEqual(steps(without), [u for u in units if u not in native.UNIT_SERVICES])
@@ -195,12 +197,14 @@ class SourceContracts(unittest.TestCase):
         for start, end in PROTECTED:
             with self.subTest(address=hex(start)):
                 altered = copy.deepcopy(profile)
-                altered['patches'][0]['address'] = hex(start)
-                with self.assertRaises(ValueError):
+                # Hooks may redirect protected sites; a fixed edit must never do so.
+                next(p for p in altered['patches'] if p['kind'] == 'heap')['address'] = hex(start)
+                with self.assertRaisesRegex(ValueError, 'Protected code/data edit'):
                     check_patch_boundaries(altered, len(profile['patches']))
         altered = copy.deepcopy(profile)
-        altered['patches'][1] = copy.deepcopy(altered['patches'][0])
-        with self.assertRaises(ValueError):
+        first, second = (p for p in altered['patches'] if p['kind'] == 'heap')
+        second['address'] = first['address']
+        with self.assertRaisesRegex(ValueError, 'Overlapping instruction edits'):
             check_patch_boundaries(altered, len(profile['patches']))
 
     def test_path_escape_and_absolute_paths_rejected(self):
@@ -237,6 +241,44 @@ class SourceContracts(unittest.TestCase):
                 with self.subTest(path=path), self.assertRaises(ValueError):
                     fresh_output(path, overwrite=True, keep=keep)
             self.assertTrue((root / 'input').is_dir() and (ROOT / 'sdk').is_dir())
+
+    def test_output_must_be_disjoint_from_inputs_even_through_aliases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'inputs' / 'source'
+            source.mkdir(parents=True)
+            sentinel = source / 'keep'
+            sentinel.write_bytes(b'original')
+            alias = root / 'alias'
+            alias.symlink_to(source, target_is_directory=True)
+            cases = [(source, alias), (source.parent, alias), (alias / 'fresh', source),
+                     (source / 'fresh', alias), (source.parent, sentinel)]
+            if (root / 'INPUTS').exists():  # case-insensitive filesystem
+                cases += [(root / 'INPUTS', source), (root / 'INPUTS/source/fresh', source)]
+            for output, keep in cases:
+                for overwrite in (False, True):
+                    with self.subTest(output=output, keep=keep, overwrite=overwrite):
+                        with self.assertRaises(ValueError):
+                            fresh_output(output, overwrite, keep=[keep])
+                        self.assertEqual(sentinel.read_bytes(), b'original')
+                        self.assertFalse((source / 'fresh').exists())
+            out = root / 'inputs' / 'sibling'
+            self.assertEqual(fresh_output(out, keep=[source]), out.resolve())
+
+    def test_overwrite_never_collapses_dotdot_before_resolving_a_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'inputs' / 'source'
+            source.mkdir(parents=True)
+            (root / 'jump').symlink_to(source, target_is_directory=True)
+            other = root / 'source'
+            other.mkdir()
+            for folder in (source, other):
+                (folder / 'keep').write_bytes(b'original')
+            with self.assertRaises(ValueError):
+                fresh_output(root / 'jump' / '..' / 'source', overwrite=True, keep=[source])
+            for folder in (source, other):
+                self.assertEqual((folder / 'keep').read_bytes(), b'original')
 
     def test_release_host_has_tools_and_compiler(self):
         pins = pipeline.toolchains()

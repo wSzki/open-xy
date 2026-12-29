@@ -27,6 +27,40 @@ A project saved on stock no longer matches its companion's
 [binding](#binding), so returning to Open-XY reads that project's numbers as
 saved, as it would without a companion.
 
+### Save failures and recovery files
+
+Before saving, the firmware checks the companion against the old project's bytes and CRC.
+It preserves matching foreign sections and binds the new companion to the saved project.
+
+The firmware stages `song.oxy.new` and verifies its closed bytes.
+Before replacing an existing companion, it also verifies a copy at `song.oxy.bak`.
+A failed replacement restores the previous companion when possible. It keeps
+the verified `.oxy.new` even after a successful restore: the restored `.oxy`
+may still describe the old `.xy`. If restoration fails, it keeps both recovery files.
+
+On load, a valid `.oxy` that matches the project takes priority. If `.oxy`
+is absent or valid but bound to different bytes, the firmware can read
+`.oxy.new` instead. The entire staged document must pass validation and
+match the current `.xy`, and there must be no `.oxy.bak`. Loading does not
+change any files.
+
+On the next save, the firmware makes the same choice **before** stock
+changes `.xy`. If it selects `.oxy.new` and stock saves successfully, it
+finishes the previous replacement and verifies the result before reusing
+`.oxy.new`. It carries the selected foreign sections into the new save.
+Any other pending recovery files block companion replacement, not the
+stock project save. If stock changes the project again and recovery fails,
+the staged file may no longer match. The firmware will not rebind stale data.
+
+`Project saved; companion save failed` means the stock project save succeeded, but its companion did not.
+Keep the `.xy`, `.oxy`, `.oxy.new` and `.oxy.bak` files before attempting recovery.
+The backup may describe the old project, not the newly saved `.xy`.
+Check its binding before restoring it.
+Do not delete recovery files just to retry.
+
+This protocol assumes stock's single GUI writer.
+It does not establish atomic replacement or power-loss durability.
+
 ## Format
 
 ```json
@@ -97,12 +131,15 @@ JSON. A key given twice in one object counts once, its last value deciding.
 
 ### Reader limits
 
-The firmware reader streams the file and keeps no document, so a companion it
-reads stays within these limits; one beyond them is ignored whole:
+The firmware streams JSON without building a document tree.
+It uses one bounded 64 KiB pool for decoded controls or foreign sections, including duplicate-key checks.
+Machines, locks and controls apply only after the whole companion and binding pass validation.
+These limits apply:
 
 - at most 64 KiB;
-- a value it skips (an unknown field, or another owner's section) nested at
-  most 8 objects or arrays deep;
+- at most 8 nested objects or arrays in each skipped value, on load and
+  save alike. The count starts at an unknown field's value in a known
+  section, or at the section object for another owner;
 - section names at most 64 bytes;
 - at most 256 distinct machines in `open-xy.machines` (the reference reader
   enforces this one too).

@@ -1,6 +1,6 @@
 """Install the reviewed Blackfin toolchain from its release archive.
 
-    python sdk.py toolchain fetch [--archive <zip>] [--dir local/toolchain]
+    python sdk.py toolchain fetch [--archive <zip>] [--dir local/toolchain] [--target-runtime <libgcc.a>]
 
 Downloads this host's archive named in profiles/toolchains.json (or uses a
 copy already downloaded), checks the archive hash, unpacks it and checks every
@@ -12,13 +12,16 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 import zipfile
 
+from . import runtime
 from .formats import require
 from .native import compiler_paths, file_hash
-from .pipeline import ROOT, TOOLCHAIN_HOME, host_platform, tool_paths, toolchains
+from .pipeline import (ROOT, TOOLCHAIN_HOME, child, host_platform, read_runtime, supplemental_runtime_pin,
+                       tool_paths, toolchains)
 
 
 def release_record():
@@ -56,19 +59,32 @@ def unpack(archive, folder, destination):
                 target.chmod(0o755)
 
 
-def fetch(record, destination, archive=None, check=verify):
-    """Install record's archive at destination; returns False if already installed."""
+def _install_runtime(directory, data):
+    """Publish a complete archive without replacing a file in an existing compiler."""
+    target = directory / runtime.ARCHIVE
+    require(child(directory, runtime.ARCHIVE) == target, 'The arithmetic runtime must not be a link')
+    if target.exists():  # compiler_paths checks an already installed copy
+        return False
+    with tempfile.NamedTemporaryFile(dir=target.parent) as staged:
+        staged.write(data)
+        staged.flush()
+        os.link(staged.name, target)
+    return True
+
+
+def fetch(record, destination, archive=None, check=verify, *, target_runtime=None):
+    """Install the host tools and any requested target archive; False if already installed."""
+    data = read_runtime(target_runtime, supplemental_runtime_pin()) if target_runtime is not None else None
     destination = Path(destination).resolve()
     if destination.exists():
         try:
             check(destination)
         except ValueError as error:
             raise ValueError(f'{destination} does not match the pins ({error}); remove it and fetch again') from None
-        return False
-    partial = destination.with_name(destination.name + '.partial')
-    if partial.exists():
-        shutil.rmtree(partial)  # an interrupted earlier fetch
-    partial.mkdir(parents=True)
+        return data is not None and _install_runtime(destination, data)
+    # A previous .partial may hold a supplied input. Own only this fetch's staging area.
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    partial = Path(tempfile.mkdtemp(prefix=destination.name + '.partial-', dir=destination.parent))
     try:
         if archive is None:
             archive = partial / 'archive.zip'
@@ -78,6 +94,8 @@ def fetch(record, destination, archive=None, check=verify):
         unpack(archive, record['folder'], partial)
         if archive == partial / 'archive.zip':
             archive.unlink()
+        if data is not None:
+            _install_runtime(partial, data)
         check(partial)
         os.replace(partial, destination)
     except BaseException:
@@ -90,12 +108,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog='sdk.py toolchain', description=__doc__.split('\n')[0])
     parser.add_argument('action', choices=['fetch'])
     parser.add_argument('--archive', type=Path, help='an already downloaded release archive')
+    parser.add_argument('--target-runtime', type=Path, metavar='libgcc.a',
+                        help='add the pinned Blackfin arithmetic archive to new or installed macOS tools')
     parser.add_argument('--dir', type=Path, default=ROOT / TOOLCHAIN_HOME, help='install directory')
     args = parser.parse_args(argv)
     record = None
     try:
         record = release_record()
-        installed = fetch(record, args.dir, args.archive)
+        installed = fetch(record, args.dir, args.archive, target_runtime=args.target_runtime)
     except (ValueError, KeyError, OSError, zipfile.BadZipFile) as error:
         print('ERROR: ' + str(error), file=sys.stderr)
         if isinstance(error, urllib.error.URLError) and record:
@@ -106,5 +126,6 @@ def main(argv=None):
                       file=sys.stderr)
         return 1
     print(('Installed' if installed else 'Already installed') +
-          f' the pinned Blackfin toolchain for {host_platform()} in {args.dir.resolve()}')
+          f' the pinned Blackfin toolchain for {host_platform()} in {args.dir.resolve()}' +
+          (' with the target arithmetic runtime' if args.target_runtime else ''))
     return 0

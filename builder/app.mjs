@@ -17,7 +17,7 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
   document.querySelectorAll('[data-device-art]').forEach(el => el.append(visuals.device()));
   // Preview links can show the guide immediately; using the builder still needs acknowledgement.
   let acknowledged = false;
-  let builderPreview = false, loadCollection, expertMode = false, building = false;
+  let builderPreview = false, loadCollection, expertMode = false, building = false, readingLayout = false;
   try { expertMode = localStorage.getItem('open-xy-expert') === 'true'; } catch {}
   const browserAllowed = supportsBrowser();
   $('browser-blocked').hidden = browserAllowed;
@@ -77,7 +77,7 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
     (!checkingOs && fitsLarger(...selection) ? ` Turn on “Use ${expandedSize()} for machines” (experimental) ${then}.` : '');
   let kit, stock, catalog, selected = [], selectedExtensions = [], extensionSettings = {}, inspected, inspectedExtension, linked, downloadUrl, built, layout, revision = 0;
   // The site's own collection, opened and as exported, which an imported machine pack extends.
-  let baseKit, baseSource, packTicket = 0;
+  let baseKit, baseSource, packTicket = 0, readingPack = false;
   // The settings chosen for the selected extensions' capabilities: the link (a unit capability
   // chooses objects) and the OS edits both take them.
   const capabilitySettings = extensions => Object.fromEntries(Object.entries(extensionSettings).filter(([c]) =>
@@ -120,12 +120,17 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
   // Named machine selections, kept in this browser only (core.readPresets). A preset
   // chooses machines; their numbers still come from the layout.
   const PRESETS_KEY = 'open-xy-machine-presets';
-  let presets = [];
+  let presets = [], presetWarning = '';
   try { presets = core.readPresets(JSON.parse(localStorage.getItem(PRESETS_KEY) ?? '[]')); } catch {}
-  function storePresets(next) {
+  function storePresets(next, success) {
     presets = next;
-    try { localStorage.setItem(PRESETS_KEY, JSON.stringify(presets)); }
-    catch { $('preset-message').textContent = 'This browser could not keep the preset; it lasts until you leave the page.'; }
+    try {
+      localStorage.setItem(PRESETS_KEY, JSON.stringify(presets));
+      presetWarning = '';
+    } catch {
+      presetWarning = 'This preset change is temporary. Reloading will restore the last saved presets.';
+    }
+    $('preset-message').textContent = presetWarning || success;
     renderPresets();
   }
   let stopPreview = () => {}, previewRevision = 0;
@@ -153,7 +158,7 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
       ready();
       if (!acknowledged) { showEntryGate(); return; }
     }
-    wizard.navigate(step);
+    if (wizard.navigate(step) === false) return;
     if ([2, 3].includes(step)) $(step === 2 ? 'machine-capacity-host' : 'extension-capacity-host').append($('selection-capacity'));
     document.querySelectorAll('[data-page]').forEach(p => p.hidden = Number(p.dataset.page) !== step);
     document.querySelectorAll('.steps button').forEach(b => {
@@ -168,16 +173,19 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
     $('choose-extensions').disabled = !(kit && selected.length && (stock || builderPreview));
     document.querySelector('.steps [data-step="3"]').disabled = $('choose-extensions').disabled;
     const reason = builderPreview ? 'You are in audition preview. Open the builder and load your OS to build firmware.'
+      : readingLayout ? 'Reading the selected layout…'
+      : readingPack ? 'Checking the selected machine pack…'
       : !stock ? 'Load your OS in Step 1 before building. Your selections will be kept.'
       : !selected.length ? 'Choose at least one machine.'
       : !linked ? 'This selection cannot be built. ' + (selectionError || 'Review the memory usage and choose fewer machines.') : '';
     $('build').disabled = !!reason || building;
     $('expert-mode').disabled = builderPreview || !acknowledged || !kit;
+    expertRecovery.hidden = builderPreview || !acknowledged;
     // Imported code is accepted only after the risk notice, never in audition preview.
     $('machine-pack').disabled = builderPreview || !acknowledged || !baseKit;
     $('expert-build').disabled = !!reason || building;
     $('expert-run').disabled = !!reason || building || !wizard.supportsQuickInstall();
-    $('expert-save').disabled = !kit || builderPreview;
+    $('expert-save').disabled = !kit || builderPreview || readingLayout;
     $('expert-reason').textContent = reason || (!wizard.supportsQuickInstall() ? 'USB copying needs a desktop browser with WebUSB. You can still build a ZIP.' : 'Ready to build and copy.');
     if (kit) facts($('expert-summary'), {
       OS: stock ? 'Verified OS 1.2.1 loaded' : 'Choose os.ldr',
@@ -199,6 +207,12 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
       if (acknowledged) navigate(1); else showEntryGate();
     },
   });
+  const expertRecovery = node('button', 'Check for an interrupted USB copy', 'secondary');
+  expertRecovery.type = 'button'; expertRecovery.id = 'mtp-recovery-expert'; expertRecovery.hidden = true;
+  expertRecovery.onclick = () => {
+    if (acknowledged && !builderPreview) return wizard.reviewRecovery(expertRecovery, () => navigate(4));
+  };
+  $('expert-guided').parentElement.append(expertRecovery);
   function showEntryGate() {
     stopPreview();
     ++previewRevision;
@@ -250,6 +264,7 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
       event.preventDefault();
       if (!browserAllowed || !$('risk-acknowledgement').checked || !$('risk-form').reportValidity()) return;
       acknowledged = true;
+      expertRecovery.hidden = false;
       $('risk-gate').hidden = true;
       $('phase-nav').hidden = false;
       $('builder-workspace').hidden = false;
@@ -300,10 +315,12 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
   });
   window.addEventListener('pagehide', graphicsDialog.clear);
   $('preview-selected').onclick = () => graphicsDialog.open({machines:selectedMachines(), screenTemplate:kit?.screenTemplate});
-  // osApplied counts OS loads that set the memory and selection (layout restores wait for them).
-  let ticket = 0, checkingOs = false, osApplied = 0;
+  let ticket = 0, checkingOs = false, layoutTicket = 0;
   // An OS check is over (or abandoned): the option and layouts can change memory again.
-  const endOsCheck = () => { checkingOs = false; memoryInput.disabled = !expandedKit; $('restore').disabled = false; };
+  const endOsCheck = () => {
+    checkingOs = false; memoryInput.disabled = !expandedKit;
+    $('restore').disabled = $('expert-config').disabled = false;
+  };
   async function acceptFirmware(file, isCurrent = () => true) {
     if (!file || !kit || !isCurrent()) return false;
     wizard.clearSourceBackup();
@@ -311,7 +328,7 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
     stock = null; ready();
     try {
       // The OS sets the memory choice, so neither it nor a layout can change it while it is checked.
-      memoryInput.disabled = $('restore').disabled = true; checkingOs = true;
+      memoryInput.disabled = $('restore').disabled = $('expert-config').disabled = true; checkingOs = true;
       wizard.setFirmwareState('checking');
       $('firmware-result').textContent = 'Verifying ' + file.name + '…';
       const recovered = await core.recoverFirmware(kit, await readBounded(file, 16 * 1024 ** 2), numbers);
@@ -324,7 +341,6 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
       const memoryNote = memoryChange && ' · ' + memoryChange;
       if (recovered.selected) {
         if (!selectionRemembered) {
-          osApplied++;  // a layout read meanwhile would undo it (a memory change is caught by itself)
           selected = recovered.selected; selectedExtensions = recovered.extensions ?? [];
           renderMachines();
         }
@@ -473,6 +489,10 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
         const kit = m.preview.kit, keys = new Map();
         // A note player's page (SDK 1.26): its keys run the player itself; nothing sounds.
         const player = m.preview.player === true;
+        const autoSlot = kit || player ? undefined : display.api.opxy_auto_portamento_slot?.();
+        // Slots 1..8 index the controls; 9..16 index the Shift row words that follow them.
+        const legato = Number.isInteger(autoSlot) && autoSlot >= 1 &&
+          autoSlot <= parameters.length + shiftWords.length;
         let selected = null, names = null;
         const selectKey = key => {
           if (!keys.has(key)) keys.set(key, core.kitKey(display.api, kit, key));
@@ -482,10 +502,22 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
         if (kit) selectKey(53);
         let serial = 0, previous = 0, handle, cancelled = false, steps = 0;
         const noteActivity = new retained.NoteActivity();
-        // A small keyboard from middle C: a key plays its note while held. The preview plays
-        // one note at a time, the newest held key; letting it go returns to the one before.
-        // A kit's keyboard is its 24 keys, F3 to E5; each hit plays out until the next.
+        // Legacy synth auditions restart the newest held key. AUTO sends the
+        // actual transitions, leaving held-note priority to the worklet.
+        // A kit plays a hit at a time on its 24 keys, F3 to E5.
         const noteNames = ['C','C♯','D','D♯','E','F','F♯','G','G♯','A','A♯','B'], held = [];
+        // AUTO retains pointer capture across focus changes. A key stays
+        // held until its last pointer or keyboard gesture actually ends.
+        const gestures = legato ? new Map() : null;
+        function liftGesture(source) {
+          const lift = gestures.get(source);
+          if (!lift) return false;
+          gestures.delete(source);
+          for (const other of gestures.values()) if (other === lift) return true;
+          lift();
+          return true;
+        }
+        const releaseKey = e => { if (liftGesture(e.code || e.key)) e.preventDefault(); };
         const keyboard = node('div', undefined, 'preview-keys');
         keyboard.id = 'preview-keys'; keyboard.setAttribute('role', 'group'); keyboard.setAttribute('aria-label', 'Preview keyboard');
         // A player's keyboard is the device's live range from its lowest key, F3 to E5, as a kit's.
@@ -503,7 +535,7 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
           const lift = () => {
             if (key.dataset.down !== 'true') return;
             key.dataset.down = 'false';
-            const sounding = held.at(-1) === note;
+            const sounding = !legato && held.at(-1) === note;
             held.splice(held.indexOf(note), 1);
             if (player) display.api.opxy_player_release(note);
             noteActivity.noteOff(note); frame(0);
@@ -512,11 +544,22 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
             if (sounding && held.length) audio.play(held.at(-1)); else audio.release(note);
           };
           if (kit) { key.dataset.note = String(note); key.dataset.selected = String(note === selected.key); }
-          key.onpointerdown = e => { e.preventDefault(); key.setPointerCapture(e.pointerId); key.focus(); press(); };
-          key.onpointerup = key.onpointercancel = key.onlostpointercapture = lift;
-          key.onkeydown = e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); if (!e.repeat) press(); } };
-          key.onkeyup = e => { if (e.key === ' ' || e.key === 'Enter') lift(); };
-          key.onblur = lift;
+          if (legato) {
+            const engage = source => {
+              if (gestures.has(source)) return;
+              gestures.set(source, lift);
+              press();
+            };
+            key.onpointerdown = e => { e.preventDefault(); key.setPointerCapture(e.pointerId); key.focus(); engage(e.pointerId); };
+            key.onpointerup = key.onpointercancel = key.onlostpointercapture = e => liftGesture(e.pointerId);
+            key.onkeydown = e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); if (!e.repeat) engage(e.code || e.key); } };
+          } else {
+            key.onpointerdown = e => { e.preventDefault(); key.setPointerCapture(e.pointerId); key.focus(); press(); };
+            key.onpointerup = key.onpointercancel = key.onlostpointercapture = lift;
+            key.onkeydown = e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); if (!e.repeat) press(); } };
+            key.onkeyup = e => { if (e.key === ' ' || e.key === 'Enter') lift(); };
+            key.onblur = lift;
+          }
           keyboard.append(key);
         }
         const volume = node('label', 'Volume', 'audition-volume'), level = node('input');
@@ -526,7 +569,7 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
         const audio = player ? silent : new audition(compiled, voiceWords(), (playing, error) => {
           if (!cancelled) frame(0);
           if (error && ticket === previewRevision) $('art-caption').textContent = 'Audio unavailable: ' + error;
-        });
+        }, {legato});
         // A kit's selected key's model, chosen on the device with Shift and the first encoder.
         const model = node('label', undefined, 'audition-model'), modelSelect = node('select');
         if (kit) {
@@ -549,6 +592,7 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
           // A player lets go of every key it holds, as the device's keys would.
           if (player) for (const note of held) display.api.opxy_player_release(note);
           held.length = 0;
+          gestures?.clear();
           for (const key of keyboard.children) key.dataset.down = 'false';
           noteActivity.panic(); frame(0); audio.stop();
         };
@@ -647,7 +691,13 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
           handle = requestAnimationFrame(animate);
         }
         if (!reduced.matches) handle = requestAnimationFrame(animate);
-        stopPreview = () => { cancelled = true; cancelAnimationFrame(handle); audio.destroy(); };
+        if (legato) window.addEventListener('keyup', releaseKey, true);
+        stopPreview = () => {
+          cancelled = true;
+          if (legato) window.removeEventListener('keyup', releaseKey, true);
+          cancelAnimationFrame(handle);
+          audio.destroy();
+        };
       } catch (error) { if (ticket === previewRevision) $('art-caption').textContent = 'Display preview unavailable: ' + error.message; }
     }
   }
@@ -872,7 +922,10 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
     $('extension-memory').textContent = '';
     $('memory-map').replaceChildren(); $('memory-legend').replaceChildren();
     try {
-      if (!selected.length) { $('room-value').textContent = 'Choose at least one machine'; $('capacity-details').replaceChildren(); ready(); return; }
+      if (!selected.length) {
+        $('room-value').textContent = 'Choose at least one machine';
+        $('capacity-details').replaceChildren(); status(); ready(); return;
+      }
       const memory = chosenKit();
       linked = core.linkKit(memory, selected, numbers, selectedExtensions, capabilitySettings(selectedExtensions));
       const allocations = kit.machines.filter(m => selected.includes(m.id)).map(m => ({name: m.name,
@@ -902,8 +955,9 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
     ready();
   }
   async function build(showOutput = true) {
-    if (builderPreview || !acknowledged || building || !stock || !linked) return false;
-    invalidate(false); building = true; ready();
+    if (builderPreview || !acknowledged || building || readingLayout || readingPack || !stock || !linked) return false;
+    // Only the wizard can prepare a build without invalidating its own copy.
+    invalidate(showOutput); building = true; ready();
     const ticket = revision; $('build').disabled = true; status('Linking and checking your build…');
     try {
       const selection = [...selected], settings = graphicsConfiguration.settings(selectedMachines()), extensions = core.extensionSelection(kit, selectedExtensions);
@@ -970,20 +1024,24 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
     const file = e.target.files[0]; e.target.value = '';
     if (!file || !baseKit || builderPreview || !acknowledged) return;
     const current = ++packTicket, base = baseKit;
+    // A pack changes the linked runtime even if no new machine is selected.
+    // Retire the existing download before the first asynchronous read.
+    readingPack = true; invalidate(); ready();
     $('machine-pack-result').textContent = 'Checking ' + file.name + '…';
     try {
-      const pack = core.readMachinePack(await readBounded(file, core.MACHINE_PACK_LIMIT));
-      const candidate = await core.importMachinePack(baseSource, pack);
+      const bytes = await readBounded(file, core.MACHINE_PACK_LIMIT);
+      if (current !== packTicket || builderPreview || !acknowledged) return;
+      const candidate = await core.importMachinePack(baseSource, core.readMachinePack(bytes));
       if (current !== packTicket || base !== baseKit || builderPreview || !acknowledged) return;
       useMachineCollection(candidate);
       const count = candidate.machines.length - baseKit.machines.length;
       $('machine-pack-result').textContent = `${count} custom ${count === 1 ? 'machine' : 'machines'} added. Select them in the catalog. Keep this ZIP to import again after reloading.` + (stock ? ' Choose your OS file again if it was built with other machines, so its selection is recognized.' : '');
     } catch (error) {
       if (current === packTicket) $('machine-pack-result').textContent = error.message || String(error);
-    }
+    } finally { if (current === packTicket) { readingPack = false; ready(); } }
   };
   $('remove-machine-pack').onclick = () => {
-    ++packTicket;
+    ++packTicket; readingPack = false;
     useMachineCollection(baseKit);
     $('machine-pack-result').textContent = 'Imported machines removed. Saved machine numbers are kept.' + (stock ? ' Choose your OS file again if it was built with other machines, so its selection is recognized.' : '');
   };
@@ -1012,7 +1070,7 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
     const a = node('a'); a.href = url; a.download = 'layout.json'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   $('expert-run').onclick = () => {
-    if (!acknowledged || builderPreview || !stock || !linked || building) return;
+    if (!acknowledged || builderPreview || !stock || !linked || building || readingLayout || readingPack) return;
     navigate(4);
     wizard.quickInstall(() => build(false));
   };
@@ -1067,17 +1125,15 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
         : update.disabled ? 'Already the selected machines'
         : selected.length === 1 ? 'Replace with the selected machine' : 'Replace with the ' + selected.length + ' selected machines';
       update.onclick = () => {
-        storePresets(core.savePreset(presets, preset.name, selected));
-        $('preset-message').textContent = 'Updated “' + preset.name + '”: ' + selected.length +
-          (selected.length === 1 ? ' machine.' : ' machines.');
+        storePresets(core.savePreset(presets, preset.name, selected),
+          'Updated “' + preset.name + '”: ' + selected.length + (selected.length === 1 ? ' machine.' : ' machines.'));
         // Its row is drawn again; keep focus on it.
         [...$('presets-list').querySelectorAll('.preset-apply')].find(b => b.querySelector('.preset-name').textContent === preset.name)?.focus();
       };
       const remove = node('button', '✕', 'preset-delete'); remove.type = 'button';
       remove.setAttribute('aria-label', 'Delete preset ' + preset.name);
       remove.onclick = () => {
-        storePresets(core.deletePreset(presets, preset.name));
-        $('preset-message').textContent = 'Deleted “' + preset.name + '”.';
+        storePresets(core.deletePreset(presets, preset.name), 'Deleted “' + preset.name + '”.');
         $('preset-name').focus();
       };
       item.append(choose, update, remove);
@@ -1085,7 +1141,7 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
     }));
   }
   $('machine-presets').addEventListener('toggle', () => {
-    if ($('machine-presets').open) { $('preset-message').textContent = ''; renderPresets(); }
+    if ($('machine-presets').open) { $('preset-message').textContent = presetWarning; renderPresets(); }
   });
   // Choosing a preset replaces the selection, as ticking its machines would.
   function choosePreset(preset) {
@@ -1110,20 +1166,26 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
     try {
       const name = $('preset-name').value;
       const replaced = presets.some(p => p.name.localeCompare(name.trim(), undefined, {sensitivity: 'base'}) === 0);
-      storePresets(core.savePreset(presets, name, selected));
+      storePresets(core.savePreset(presets, name, selected),
+        (replaced ? 'Updated “' : 'Saved “') + name.trim().replace(/\s+/g, ' ') + '”: ' +
+        selected.length + (selected.length === 1 ? ' machine.' : ' machines.'));
       $('preset-name').value = '';
-      $('preset-message').textContent = (replaced ? 'Updated “' : 'Saved “') + name.trim().replace(/\s+/g, ' ') + '”: ' +
-        selected.length + (selected.length === 1 ? ' machine.' : ' machines.');
     } catch (error) { $('preset-message').textContent = error.message; }
   };
   $('restore').onchange = async e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    e.target.value = '';  // allow a second choice, even of the same file
+    const current = ++layoutTicket, before = revision;
+    readingLayout = true; ready();
     try {
-      // The input is disabled while an OS is checked. An OS check that started, or even
-      // finished, during the read set the memory and selection, so this layout waits.
-      const applied = osApplied, collection = kit, memoryBefore = expandedMemory();
-      const saved = JSON.parse(new TextDecoder().decode(await readBounded(e.target.files[0], 65536)));
-      core.requireThat(!checkingOs && osApplied === applied && kit === collection && expandedMemory() === memoryBefore,
+      // Both file inputs share this order. A superseded read must not even
+      // report an error over the result of the user's newer choice.
+      const bytes = await readBounded(file, 65536);
+      if (current !== layoutTicket) return;
+      core.requireThat(!checkingOs && revision === before,
         'Your OS file, the machines or the memory choice changed meanwhile. Load the layout again if you still want it.');
+      const saved = JSON.parse(new TextDecoder().decode(bytes));
       const loaded = core.readLayout(kit, saved);
       // A layout keeps its machine numbers even when an extension it names is no
       // longer offered; that extension is left out and named.
@@ -1139,7 +1201,10 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
       const context = loaded.memoryUnavailable
         ? `This layout used ${mib(loaded.memoryUnavailable)} experimental memory, which this site doesn’t offer. ` : '';
       let wanted = loaded.selected && !loaded.memoryUnavailable ? loaded.expanded === true : expandedMemory(), grown = false;
-      if (loaded.selected) {
+      if (loaded.selected?.length === 0) {
+        // A saved empty selection is not a request to link an empty build.
+        core.assignNumbers(kit, loaded.selected, loaded.machines);
+      } else if (loaded.selected) {
         const link = memory => core.linkKit(kitFor(memory), loaded.selected, loaded.machines, extensions,
           capabilitySettings(extensions));
         try { link(wanted); }
@@ -1174,7 +1239,8 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
           ? ' It lists no machines, so its experimental memory choice is not applied; the current one stays.' : '') +
         (missing.length ? ' Extensions this site no longer offers: ' + missing.join(', ') + '.' : '') + unbuildable,
         Boolean(unbuildable));
-    } catch (error) { fail(error); } finally { e.target.value = ''; }  // the same file can be chosen again
+    } catch (error) { if (current === layoutTicket) fail(error); }
+    finally { if (current === layoutTicket) { readingLayout = false; ready(); } }
   };
   $('save-layout').onclick = () => {
     if (!layout) return;
@@ -1186,7 +1252,7 @@ export async function createBuilder({core = Core, wizardApi = Wizard, retained =
     const hadOs = stock != null || checkingOs;
     invalidate(); stock = null; kit = baseKit = next; baseSource = data;
     // A new collection drops an imported pack, which extended the previous one.
-    ++packTicket;
+    ++packTicket; readingPack = false;
     $('remove-machine-pack').hidden = true;
     $('machine-pack-result').textContent = '';
     selectionRemembered = false; selectedExtensions = []; extensionSettings = {}; editedExtensionSettings.clear();

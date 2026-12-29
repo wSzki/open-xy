@@ -21,7 +21,17 @@ class Element {
   focus() {}
 }
 
-function sourceFlow(t, {fake, bytes, hash, usb = true, files = {}}) {
+function journal() {
+  let record;
+  return {
+    exclusive: work => work(),
+    async read() { return structuredClone(record); },
+    async reserve(value) { assert.equal(record, undefined); record = structuredClone(value); },
+    async finish(id) { assert.equal(id, record.manifest.id); record = undefined; },
+  };
+}
+
+function sourceFlow(t, {fake, bytes, hash, usb = true, files = {}, getFiles = () => files, recovery = journal(), confirm = () => false}) {
   const html = readFileSync(new URL('../builder/index.html', import.meta.url), 'utf8');
   const elements = new Map([...html.matchAll(/<[^>]*\bid="([^"]+)"[^>]*>/g)].map(([tag, id]) =>
     [id, Object.assign(new Element(), {hidden: /\bhidden\b/.test(tag)})]));
@@ -30,7 +40,7 @@ function sourceFlow(t, {fake, bytes, hash, usb = true, files = {}}) {
   const globals = {
     document: {getElementById: $, createElement: () => new Element(), createElementNS: () => new Element(),
       querySelector: () => new Element()},
-    window: {addEventListener() {}}, matchMedia: () => ({matches: true}), isSecureContext: true,
+    window: {addEventListener() {}, confirm}, matchMedia: () => ({matches: true}), isSecureContext: true,
     navigator: {requestMIDIAccess() { throw new Error('Unexpected MIDI access'); },
       usb: usb ? {requestDevice: async () => { requests++; return fake.device; }} : undefined},
   };
@@ -40,7 +50,7 @@ function sourceFlow(t, {fake, bytes, hash, usb = true, files = {}}) {
     t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name]);
   }
   const wizard = createWizard({getKit: () => ({profile: {stock_bytes: bytes.length, stock_sha256: hash}, machines: []}),
-    getSelected: () => [], hasDownload: () => true, getFiles: () => files,
+    getSelected: () => [], hasDownload: () => true, getFiles, recovery,
     onFirmware: async (file, isCurrent) => { assert.equal(isCurrent(), true); accepted.push(new Uint8Array(await file.arrayBuffer())); return true; }});
   const click = label => {
     const button = $('flow-actions').children.find(b => b.id === label || b.textContent === label);
@@ -323,6 +333,7 @@ test('installation links preview the edited steps without a build or device acce
   const html = readFileSync(new URL('../builder/index.html', import.meta.url), 'utf8');
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, new Element()]));
   const $ = id => { assert.ok(elements.has(id), `Missing authored element: ${id}`); return elements.get(id); };
+  $('expert-guided').parentElement = new Element();
   let deviceRequests = 0, exits = 0;
   const listeners = new Map();
   const pages = [1, 2, 3, 4].map(page => Object.assign(new Element(), {dataset: {page: String(page)}}));
@@ -438,6 +449,7 @@ test('installation links preview the edited steps without a build or device acce
   createBuilder({wizardApi:{createWizard}, visuals:Visuals, supportsBrowser:supportsDeviceApis}).catch(error => { startupError = error; });
   await Promise.resolve();
   assert.ifError(startupError);
+  assert.equal($('expert-guided').parentElement.children.find(b => b.id === 'mtp-recovery-expert').hidden, true);
   assert.equal($('risk-gate').hidden, true);
   assert.equal($('risk-acknowledgement').checked, false);
   assert.equal($('risk-acknowledgement').disabled, true);
@@ -556,6 +568,10 @@ test('expert build-and-copy chooses USB in the gesture, builds before opening, v
   assert.equal(f.$('device-flow').dataset.quick, 'true');
   assert.equal(f.$('flow-exit').textContent, 'Back to expert mode');
   assert.equal(fake.state.opened, false);
+  assert.equal(f.$('flow-back').hidden, true);
+  f.$('flow-exit').onclick();
+  f.wizard.navigate(1);
+  assert.equal(f.$('os-version').hidden, false);
 });
 
 test('expert build failures and cancellation before completion cannot write any files', async t => {
@@ -573,6 +589,61 @@ test('expert build failures and cancellation before completion cannot write any 
   await f.wizard.quickInstall(async () => true);
   assert.deepEqual(fake.state.read('os.ldr'), files['os.ldr']);
   assert.match(f.$('flow-title').textContent, /Files verified/);
+});
+
+test('the expert retry button reruns failed preparation before USB can open, never sending older files', async t => {
+  const fake = fakeDevice(), files = {'os.ldr':Uint8Array.of(41)};
+  const f = sourceFlow(t, {fake, bytes:Uint8Array.of(1), files});
+  let attempts = 0;
+  await f.wizard.quickInstall(async () => {
+    assert.equal(fake.state.opened, false);
+    if (++attempts === 1) return false;
+    files['os.ldr'] = Uint8Array.of(42);
+    return true;
+  });
+  assert.deepEqual(fake.state.ops, []);
+  await f.click('mtp-send');
+  assert.equal(attempts, 2);
+  assert.deepEqual(fake.state.read('os.ldr'), Uint8Array.of(42));
+  assert.match(f.$('flow-title').textContent, /Files verified/);
+});
+
+for (const changed of [false, true]) test('expert transfer retry ' +
+  (changed ? 'prepares a new selection' : 'retains the verified build'), async t => {
+  const fake = fakeDevice({busy:true});
+  let available, builds = 0;
+  const f = sourceFlow(t, {fake, bytes:Uint8Array.of(1), getFiles:() => available});
+  await f.wizard.quickInstall(async () => {
+    available = {'os.ldr':Uint8Array.of(++builds)};
+    return true;
+  });
+  assert.equal(fake.state.read('os.ldr'), undefined);
+  if (changed) available = null;
+  const healthy = fakeDevice();
+  fake.device = healthy.device;
+  await f.click('mtp-send');
+  assert.deepEqual(healthy.state.read('os.ldr'), Uint8Array.of(changed ? 2 : 1));
+  assert.equal(builds, changed ? 2 : 1);
+});
+
+test('changing inputs as the expert USB connection opens blocks the obsolete copy', async t => {
+  const fake = fakeDevice(), open = fake.device.open;
+  let available, builds = 0;
+  const f = sourceFlow(t, {fake, bytes:Uint8Array.of(1), getFiles:() => available});
+  fake.device.open = async () => {
+    await open();
+    available = null;
+    f.wizard.invalidate();
+  };
+  await f.wizard.quickInstall(async () => {
+    available = {'os.ldr':Uint8Array.of(++builds)};
+    return true;
+  });
+  assert.equal(fake.state.read('os.ldr'), undefined);
+  assert.match(f.$('dev-status').textContent, /build changed/i);
+  fake.device.open = open;
+  await f.click('mtp-send');
+  assert.deepEqual(fake.state.read('os.ldr'), Uint8Array.of(2));
 });
 
 test('retry waits for a cancelled USB claim to finish and release the interface', async t => {
@@ -622,6 +693,176 @@ test('expert copy stops on corrupt readback before writing the OS', async t => {
   assert.doesNotMatch(f.$('flow-title').textContent, /Files verified/);
   assert.equal(fake.state.opened, false);
 });
+
+test('expert copy asks for all replacements before adding anything, and refuses unavailable backup storage', async t => {
+  const bytes = Uint8Array.of(42), files = {'content/new': bytes, 'layout.json': bytes, 'os.ldr': bytes};
+  for (const agree of [false, true]) await t.test(agree ? 'backup denied' : 'replacement declined', async visit => {
+    const fake = fakeDevice({files: {'layout.json': Uint8Array.of(1), 'os.ldr': Uint8Array.of(2)}});
+    const prompts = [], recovery = journal();
+    recovery.reserve = async () => { throw new Error('Backup permission denied.'); };
+    const f = sourceFlow(visit, {fake, bytes, files, recovery, confirm: text => { prompts.push(text); return agree; }});
+    await f.wizard.quickInstall(async () => true);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /layout\.json[\s\S]*os\.ldr/);
+    assert.deepEqual(fake.state.ops.filter(op => ['100b', '100c', '100d'].includes(op)), []);
+    assert.match(f.$('dev-status').textContent, agree ? /permission denied/ : /cancelled/i);
+    assert.doesNotMatch(f.$('flow-title').textContent, /Files verified/);
+  });
+});
+
+test('stopping after a verified dependency reverses it without writing the OS', async t => {
+  const bytes = Uint8Array.of(42), files = {'content/a': bytes, 'content/b': bytes, 'os.ldr': bytes};
+  const fake = fakeDevice({files: {'content/a': Uint8Array.of(1)}}), recovery = journal();
+  const f = sourceFlow(t, {fake, bytes, files, recovery, confirm: () => true});
+  const log = f.$('mtp-log');
+  let stopped = false;
+  log.replaceChildren = (...items) => {
+    log.children = items;
+    if (!stopped && items.some(item => /Replaced content\/a .*verified/.test(item.textContent))) {
+      stopped = true;
+      f.$('dev-cancel').onclick();
+    }
+  };
+  await f.wizard.quickInstall(async () => true);
+  assert.equal(stopped, true);
+  assert.deepEqual(fake.state.read('content/a'), Uint8Array.of(1));
+  assert.deepEqual(fake.state.paths(), ['content/', 'content/a']);
+  assert.equal(await recovery.read(), undefined);
+  assert.doesNotMatch(f.$('flow-title').textContent, /Files verified/);
+});
+
+test('a disconnect leaves a downloadable recovery record across visits, not a blind retry', async t => {
+  const bytes = Uint8Array.of(42), files = {'content/a': bytes, 'layout.json': bytes, 'os.ldr': bytes};
+  const original = Uint8Array.of(99), recovery = journal();
+  const fake = fakeDevice({files: {'content/a': original}});
+  fake.device.serialNumber = 'original-unit';
+  const transfer = fake.device.transferOut;
+  fake.device.transferOut = async (endpoint, data) => {
+    if (fake.state.read('content/a')?.[0] === 42 && new DataView(data.buffer, data.byteOffset).getUint16(6, true) === 0x100c) {
+      fake.state.opened = false;
+      throw new DOMException('Disconnected', 'NotFoundError');
+    }
+    return transfer(endpoint, data);
+  };
+  const f = sourceFlow(t, {fake, bytes, files, recovery, confirm: () => true});
+  await f.wizard.quickInstall(async () => true);
+  assert.equal(fake.state.read('os.ldr'), undefined);
+  assert.deepEqual(fake.state.read('content/a'), bytes);
+  assert.match(f.$('flow-title').textContent, /recover/i);
+  assert.ok(!f.$('flow-actions').children.some(b => b.id === 'mtp-send'));
+  await t.test('recover without loading an OS or requesting USB', async visit => {
+    const again = sourceFlow(visit, {fake, bytes, recovery});
+    again.$('source-mac').onclick();
+    await again.$('source-start').children.find(button => button.id === 'mtp-recovery').onclick();
+    assert.equal(again.requests(), 0);
+    const links = again.$('mtp-log').children.flatMap(li => li.children).filter(link => link.download);
+    const download = name => fetch(links.find(link => link.download === name).href);
+    assert.deepEqual(new Uint8Array(await (await download('a')).arrayBuffer()), original);
+    assert.deepEqual((await (await download('transfer.json')).json()).files.map(file => file.path),
+      ['content/a', 'layout.json', 'os.ldr']);
+    again.$('flow-exit').onclick();
+  });
+  await t.test('recover at the version question before choosing a computer', async visit => {
+    const again = sourceFlow(visit, {fake, bytes, recovery});
+    await again.$('os-version').children.find(button => button.id === 'mtp-recovery-version').onclick();
+    assert.equal(again.requests(), 0);
+    assert.match(again.$('flow-detail').textContent, /Do not flash/);
+    again.$('flow-exit').onclick();
+    assert.equal(again.$('os-version').hidden, false);
+  });
+  await t.test('recover directly from expert mode and leave guided mode usable', async visit => {
+    const again = sourceFlow(visit, {fake, bytes, recovery});
+    const expert = new Element();
+    await again.wizard.reviewRecovery(expert, () => again.wizard.navigate(4));
+    assert.equal(again.requests(), 0);
+    assert.match(again.$('flow-detail').textContent, /Do not flash/);
+    assert.equal(again.$('flow-download').hidden, true);
+    again.$('flow-exit').onclick();
+    again.wizard.navigate(1);
+    assert.equal(again.$('os-version').hidden, false);
+  });
+  await t.test('the next install only offers recovery until every original matches', async visit => {
+    const again = sourceFlow(visit, {fake, bytes, files, recovery, confirm: () => true});
+    await again.wizard.quickInstall(async () => true);
+    assert.equal(again.requests(), 1);
+    assert.deepEqual(fake.state.deleted, ['a']);
+    assert.ok(!again.$('flow-actions').children.some(b => b.id === 'mtp-send'));
+    const restored = fakeDevice({files: {'content/a': original}});
+    restored.device.serialNumber = 'original-unit';
+    fake.device = restored.device;
+    await again.click('mtp-check');
+    assert.equal(await recovery.read(), undefined);
+    assert.deepEqual(restored.state.ops.filter(op => ['100b', '100c', '100d'].includes(op)), []);
+    assert.doesNotMatch(again.$('flow-title').textContent, /Files verified/);
+  });
+});
+
+test('invalidating the build during replacement consent prevents every write', async t => {
+  const bytes = Uint8Array.of(42), files = {'content/a': bytes, 'os.ldr': bytes};
+  const fake = fakeDevice({files: {'content/a': Uint8Array.of(1)}}), recovery = journal();
+  let available = files, invalidated = false;
+  const f = sourceFlow(t, {fake, bytes, getFiles: () => available, recovery, confirm: () => {
+    f.wizard.invalidate(); available = null; invalidated = true; return true;
+  }});
+  await f.wizard.quickInstall(async () => true);
+  assert.equal(invalidated, true);
+  assert.deepEqual(fake.state.ops.filter(op => ['100b', '100c', '100d'].includes(op)), []);
+  assert.deepEqual(fake.state.read('content/a'), Uint8Array.of(1));
+  assert.equal(fake.state.read('os.ldr'), undefined);
+  assert.equal(fake.state.opened, false);
+  assert.equal(await recovery.read(), undefined);
+  assert.match(f.$('dev-status').textContent, /build changed/i);
+  assert.doesNotMatch(f.$('flow-title').textContent, /Files verified/);
+});
+
+for (const stage of ['dependency', 'OS deletion', 'OS acceptance', 'artifact replacement']) test(
+  `changing a build during ${stage} keeps USB through rollback without sending obsolete firmware`, async t => {
+    const original = Uint8Array.of(1), bytes = Uint8Array.of(42), recovery = journal();
+    const fake = fakeDevice({files: {'content/a': original, 'os.ldr': original}});
+    const {device, state} = fake;
+    let available, builds = 0;
+    const f = sourceFlow(t, {fake, bytes, getFiles: () => available, recovery, confirm: () => true});
+    const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+    const receive = device.transferIn;
+    const written = [];
+    device.transferIn = async endpoint => {
+      const result = await receive(endpoint);
+      const op = state.ops.at(-1), replacingOS = state.deleted.includes('os.ldr');
+      if (op === '100d' && replacingOS) written.push(state.read('os.ldr')[0]);
+      const pause = stage === 'dependency' ? op === '100d' && !replacingOS
+        : replacingOS && op === (stage === 'OS deletion' ? '100b' : '100c');
+      if (pause) {
+        paused.resolve();
+        await resume.promise;
+      }
+      return result;
+    };
+    const copy = f.wizard.quickInstall(async () => {
+      available = {'content/a': bytes, 'os.ldr': Uint8Array.of(42 + builds++)};
+      return true;
+    });
+    await paused.promise;
+    try {
+      if (stage === 'artifact replacement') available = {'os.ldr': Uint8Array.of(99)};
+      else { f.wizard.invalidate(); available = null; }
+      assert.equal(state.claimed, 0);
+      assert.equal(f.wizard.navigate(2), false);
+      assert.ok(await recovery.read());
+    } finally { resume.resolve(); await copy; }
+    assert.equal(written.includes(42), false, 'never send the obsolete OS');
+    assert.deepEqual(state.read('content/a'), original);
+    assert.deepEqual(state.read('os.ldr'), original);
+    assert.equal(state.claimed, null);
+    assert.equal(state.opened, false);
+    assert.equal(await recovery.read(), undefined);
+    assert.match(f.$('dev-status').textContent, /build changed.*restored/i);
+    assert.doesNotMatch(f.$('flow-title').textContent, /Files verified/);
+    device.transferIn = receive;
+    await f.click('mtp-send');
+    assert.equal(builds, 2);
+    assert.deepEqual(state.read('os.ldr'), Uint8Array.of(43));
+    assert.match(f.$('flow-title').textContent, /Files verified/);
+  });
 
 test('expert copy without WebUSB never builds or requests a device', async t => {
   const f = sourceFlow(t, {fake: fakeDevice(), bytes: new Uint8Array(1), hash: '', usb: false});

@@ -10,16 +10,18 @@ struct CompanionMachine {
     const char* page;
     bool effect;
 };
+
+// Valid only during sdk_project_loaded. These are the last entries decoded by
+// the hook that accepted the binding, never a second read of either file.
+const u8* companion_machine_data(const char* name, u32& size);
+const u8* companion_aux_data(u32 track, u32 pattern);
 }}
 
 // The selected machines, sorted by ID and ending with a null ID: the table startup builds
 // from their records (machine_tables.cpp).
 extern "C" const opxy::platform::CompanionMachine* sdk_companion_machines __asm__("sdk_companion_machines");
 
-// What track control machines keep, written into the open companion: generated in
+// What track control machines keep, written to CompanionWriter: generated in
 // startup.cpp, which reaches the control service (track_control_project.cpp) when the
 // collection links it.
 extern "C" opxy::u32 sdk_project_kept(void* file) __asm__("sdk_project_kept");
-// The bytes the companion being written gives open-xy.locks, after open-xy.control:
-// set by the companion writer (project_companion.cpp) while it writes, 0 otherwise.
-extern "C" opxy::u32 sdk_companion_reserved __asm__("sdk_companion_reserved");

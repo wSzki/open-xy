@@ -14,6 +14,7 @@ from pathlib import Path
 from . import audio_telemetry, benchmark, track_stage
 from .adapters import (CONTROL_USINGS, companion_row, drum_row, kit_row, lfo_row, model_edit_row, player_row, sample_row,
                        send_row, synth_control_row, track_control_row)
+from .definitions import auto_portamento_slot
 from .formats import require
 from .machines import RECORD_KINDS, record_order
 from .stock_tables import EFFECT_COUNT, ENGINE_COUNT
@@ -104,6 +105,7 @@ def render(m, sweep=False):
             data.append('const opxy::i32 benchmark_defaults[8] = {' + ', '.join(map(str, defaults)) + '};')
         rows += ['benchmark_runs', str(len(run_rows)), 'benchmark_settings' if settings else 'nullptr', str(len(settings)),
                  'benchmark_defaults' if settings else 'nullptr']
+    rows.append(str(auto_portamento_slot(m.definition)))
     unique = []
     for d in declarations:
         if d not in unique:

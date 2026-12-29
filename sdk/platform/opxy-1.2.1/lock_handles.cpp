@@ -3,6 +3,7 @@
 // open-xy.locks section. GUI role only: the sequencer, the editor, note start, save and
 // load all run there.
 #include "lock_handles.hpp"
+#include "project_files.hpp"
 #include "stock.hpp"
 
 namespace opxy { namespace platform { namespace step_locks {
@@ -238,45 +239,23 @@ u32 length_of(const char* s) {
 }
 u32 base64_bytes(u32 bytes) { return 4 * ((bytes + 2) / 3); }
 
-// newlib's fwrite, as stock's project writer calls it (8d591304).
-u32 file_write(const void* data, u32 size, u32 count, void* file) {
-    return stock<u32(const void*, u32, u32, void*)>(0x8fed0780)(data, size, count, file);
-}
-const char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 class Base64Out {
 public:
-    explicit Base64Out(void* file) : file_(file) {}
-    void put(const char* s) { while (*s) text(*s++); }
+    explicit Base64Out(void* file) : out_(*static_cast<CompanionWriter*>(file)) {}
+    void put(const char* s) { out_.put(s); }
     void byte(u8 b) {
         group_[held_++] = b;
-        if (held_ == 3) emit();
+        if (held_ == 3) finish();
     }
     void finish() {
-        if (held_) emit();
-        if (length_) file_write(buffer_, length_, 1, file_);
-        length_ = 0;
+        if (held_) out_.base64(group_, held_);
+        held_ = 0;
     }
 
 private:
-    void text(char c) {
-        if (length_ == sizeof buffer_) {
-            file_write(buffer_, length_, 1, file_);
-            length_ = 0;
-        }
-        buffer_[length_++] = c;
-    }
-    void emit() {
-        const u32 v = group_[0] << 16 | (held_ > 1 ? group_[1] << 8 : 0) | (held_ > 2 ? group_[2] : 0);
-        text(kBase64[v >> 18]);
-        text(kBase64[v >> 12 & 63]);
-        text(held_ > 1 ? kBase64[v >> 6 & 63] : '=');
-        text(held_ > 2 ? kBase64[v & 63] : '=');
-        held_ = 0;
-    }
-    void* file_;
-    char buffer_[256];
-    u32 length_ = 0, held_ = 0;
+    CompanionWriter& out_;
     u8 group_[3];
+    u32 held_ = 0;
 };
 }
 

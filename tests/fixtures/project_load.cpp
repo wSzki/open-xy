@@ -8,6 +8,7 @@
 #include <cstring>
 #include <project_companion.cpp>
 #include "project_master.hpp"
+#include "project_stock.hpp"
 
 // What startup.cpp gives a build without the control service.
 extern "C" opxy::u32 sdk_project_kept(void*) { return 0; }
@@ -29,14 +30,6 @@ int tracks;
 char** specs;
 unsigned deserialize_result;
 
-void* open_file(const char* path, const char* mode) { return std::fopen(path, mode); }
-opxy::u32 read_file(void* data, opxy::u32 size, opxy::u32 count, void* file) {
-    return static_cast<opxy::u32>(std::fread(data, size, count, static_cast<std::FILE*>(file)));
-}
-opxy::u32 write_file(const void* data, opxy::u32 size, opxy::u32 count, void* file) {
-    return static_cast<opxy::u32>(std::fwrite(data, size, count, static_cast<std::FILE*>(file)));
-}
-int close_file(void* file) { return std::fclose(static_cast<std::FILE*>(file)); }
 opxy::u32* field(unsigned track, unsigned pattern) {
     return reinterpret_cast<opxy::u32*>(project + 0xd7c + track * kTrack + pattern * kPattern + 0x18);
 }
@@ -73,11 +66,8 @@ static const opxy::platform::CompanionMachine sdk_companion_machines_rows[] = {
 const opxy::platform::CompanionMachine* sdk_companion_machines = sdk_companion_machines_rows;
 
 Address opxy::platform::host_stock_address(Address address) {
+    if (Address target = project_stock::address(address)) return target;
     switch (address) {
-    case 0x8fed0348: return reinterpret_cast<Address>(&open_file);
-    case 0x8fed05bc: return reinterpret_cast<Address>(&read_file);
-    case 0x8fed0780: return reinterpret_cast<Address>(&write_file);
-    case 0x8fed00ae: return reinterpret_cast<Address>(&close_file);
     case 0x8d599b10: return reinterpret_cast<Address>(&stock_deserialize);
     }
     std::abort();

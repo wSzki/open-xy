@@ -276,6 +276,352 @@ class FirmwareWriter(unittest.TestCase):
         self.assertIn('{"probefx", probefx_fx_id, probefx_fx_page_id, true},', source)
 
 
+class FirmwareCompanion(unittest.TestCase):
+    """Run the save and load hooks with the real control reader, in a fresh process per operation."""
+
+    @classmethod
+    def setUpClass(cls):
+        from test_sample_services import HOST_CXX
+        if not HOST_CXX:
+            raise unittest.SkipTest('No working host C++ compiler (set OPXY_TEST_HOST_CXX)')
+        folder = tempfile.TemporaryDirectory(prefix='companion-hooks-')
+        cls.addClassCleanup(folder.cleanup)
+        cls.writer = host_writer(Path(folder.name))
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix='companion-data-')
+        self.addCleanup(folder.cleanup)
+        self.song = Path(folder.name) / 'song.xy'
+        self.file = self.song.with_suffix('.oxy')
+        self.song.write_bytes(PROJECT)
+        self.document = json.loads(companion(PROJECT, {'karplus': {'engine': 45, 'page': 83}}, kept={'morph': b'k'}))
+        self.document['sections']['open-xy.locks'] = {'version': 1, 'pool': 'TQ=='}
+        self.document['sections']['someone.tuning'] = {'version': 3, 'scale': [0, 2, 4], 'name': 'café'}
+        self.file.write_bytes(canonical(self.document))
+
+    def invoke(self, *args, result=1, **env):
+        run = subprocess.run([str(self.writer), str(self.song), str(result), *args], env=dict(os.environ, **env),
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run
+
+    def test_foreign_sections_follow_the_project_across_changed_and_unchanged_saves(self):
+        self.invoke(result=0)
+        self.assertEqual(self.song.read_bytes(), PROJECT)
+        self.assertEqual(self.file.read_bytes(), canonical(self.document))
+        self.invoke()
+        data = self.song.read_bytes()
+        self.assertNotEqual(data, PROJECT)
+        expected = json.loads(companion(data, SAVED, kept={'morph': b'stat\xff'}))
+        expected['sections']['someone.tuning'] = self.document['sections']['someone.tuning']
+        self.assertEqual(self.file.read_bytes(), canonical(expected))
+        self.invoke()
+        self.assertEqual(self.file.read_bytes(), canonical(expected))
+        # A stale companion happens to match the *next* save but not the old .xy.
+        self.song.write_bytes(bytes(reversed(data)))
+        self.invoke()
+        self.assertEqual(self.file.read_bytes(), companion(data, SAVED, kept={'morph': b'stat\xff'}))
+
+    def test_one_acceptance_for_machines_locks_and_control(self):
+        raw = self.file.read_bytes()
+        accepted = 'engine 36 locks M\n6b/1\n'
+        rejected = 'engine 45 locks -\n/0\n'
+        for data, expected in (
+                (raw, accepted),
+                (raw.ljust(LIMIT), accepted),
+                (raw.ljust(LIMIT + 1), rejected),
+                (raw + b'{}', rejected),
+                (raw[:-3], rejected),
+                (raw.replace(b'"version": 3', b'"version": false'), rejected),
+                (raw.replace(b'"page": 83', b'"page": false'), rejected),
+                (raw[:-2] + b', "version": 2}', rejected),
+                (raw[:-2] + b', "sections": {}}', rejected),
+                (raw.replace(b'"morph": "aw=="', br'"morph": null, "m\u006frph": "\u0061w=="'), accepted),
+                (raw.replace(b'"morph": "aw=="', b'"morph": "aw==", "morph": 7'), 'engine 36 locks M\n/0\n'),
+                (raw.replace(b'"open-xy.control": {', b'"open-xy.control": {"version": 2}, "open-xy.control": {'), accepted),
+                (raw.replace(b'"open-xy.locks": {', b'"open-xy.locks": {"pool":"QQ==","version":1}, "open-xy.locks": {'), accepted),
+        ):
+            with self.subTest(tail=data[-48:]):
+                self.file.write_bytes(data)
+                self.assertEqual(self.invoke('inspect').stdout, expected)
+        self.file.write_bytes(raw)
+        self.assertEqual(self.invoke('inspect', OPXY_TEST_PROJECT_FAILURE='second-read').stdout, accepted)
+        for failure in ('old-read', 'old-close', 'project-read', 'project-close', 'allocate'):
+            with self.subTest(failure=failure):
+                self.assertEqual(self.invoke('inspect', OPXY_TEST_PROJECT_FAILURE=failure).stdout, rejected)
+
+    def test_control_subobjects_replace_rather_than_accumulate(self):
+        aux = '{"0":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}'
+        machines = '"machines":{"morph":"aw=="}'
+        for fields, result in (
+                (machines + ',"machines":{}', '/0\n'),
+                (machines + ',"machines":null', '/0\n'),
+                (machines + ',"aux":{"11":' + aux + '}', 'aux 11 0 0 0 0 0 0 0 0 0\n6b/1\n'),
+                (machines + ',"aux":{"11":' + aux + '},"aux":{}', '6b/1\n'),
+                (machines + ',"aux":{"11":' + aux + ',"11":{}}', '6b/1\n'),
+                ('"aux":{"11":' + aux + '},"machines":{}', 'aux 11 0 0 0 0 0 0 0 0 0\n/0\n')):
+            with self.subTest(fields=fields):
+                section = '{"version":1,' + fields + '}'
+                self.file.write_bytes(raw_companion([], [('open-xy.control', section)]))
+                self.assertEqual(self.invoke('read').stdout, result)
+
+    def test_foreign_depth_counts_the_section_and_late_keys_replace_earlier_values(self):
+        raw = self.file.read_bytes()
+        for depth in (8, 9):
+            payload = b'[' * (depth - 1) + b'0' + b']' * (depth - 1)
+            extra = b'"someone.tuning": null, "someone.tuning": {"deep":' + payload + b','
+            self.file.write_bytes(raw.replace(b'"someone.tuning": {', extra))
+            expected = 'engine 36 locks M\n6b/1\n' if depth == 8 else 'engine 45 locks -\n/0\n'
+            self.assertEqual(self.invoke('inspect').stdout, expected)
+
+    def test_unknown_sdk_fields_have_the_same_depth_limit_on_load_and_save(self):
+        for depth in (8, 9):
+            payload = '[' * depth + '0' + ']' * depth
+            for name, field in (('open-xy.control', '"future":%s'),
+                                ('open-xy.control', '"aux":{"11":{"future":%s}}'),
+                                ('open-xy.locks', '"future":%s'),
+                                ('open-xy.master-filter', '"parameters":{"future":%s}')):
+                with self.subTest(depth=depth, section=name, field=field):
+                    self.song.write_bytes(PROJECT)
+                    sections = self.document['sections'].copy()
+                    sections['open-xy.master-filter'] = {'version': 2}
+                    prefix = ('"' + name + '": {').encode()
+                    raw = edited(self.document, sections=sections).replace(prefix, prefix + (field % payload + ',').encode())
+                    self.file.write_bytes(raw)
+                    expected = 'engine 36 locks M\n6b/1\n' if depth == 8 else 'engine 45 locks -\n/0\n'
+                    self.assertEqual(self.invoke('inspect').stdout, expected)
+                    self.assertEqual(self.invoke().stderr, '')
+                    saved = parse(self.file.read_bytes())['sections']
+                    self.assertEqual(saved.get('someone.tuning'), sections['someone.tuning'] if depth == 8 else None)
+
+    def test_duplicate_repair_shares_one_pool_with_controls_and_foreign_values(self):
+        raw = self.file.read_bytes().replace(b'"someone.tuning": {',
+                                             br'"someone.tuning":null,"someone.tun\u0069ng":{')
+        raw = raw.replace(b'"sections": {', b'"sections": {"open-xy.future":[],"open-xy.future":{"version":3},')
+        self.file.write_bytes(raw.ljust(LIMIT))
+        mode = {'OPXY_TEST_PROJECT_FAILURE': 'single-pool'}
+        self.assertEqual(self.invoke('inspect', **mode).stdout, 'engine 36 locks M\n6b/1\n')
+        self.assertEqual(self.invoke(**mode).stderr, '')
+        saved = parse(self.file.read_bytes())['sections']
+        self.assertEqual(saved['someone.tuning'], self.document['sections']['someone.tuning'])
+        self.assertNotIn('open-xy.future', saved)
+
+    def test_multichunk_merge_preserves_distinct_foreign_keys_and_values(self):
+        sections = self.document['sections']
+        for name in ('a.one', 'a.two', 'z.one', 'z.two'):
+            sections[name] = {'version': 1, 'data': name * 250}
+        self.file.write_bytes(canonical(self.document))
+        self.invoke()
+        expected = json.loads(companion(self.song.read_bytes(), SAVED, kept={'morph': b'stat\xff'}))
+        expected['sections'].update((k, v) for k, v in sections.items() if not k.startswith('open-xy.'))
+        self.assertEqual(self.file.read_bytes(), canonical(expected))
+
+    def test_optional_sections_do_not_veto_each_other(self):
+        for name, result in [('open-xy.machines', 'engine 45 locks M\n6b/1\n'),
+                             ('open-xy.locks', 'engine 36 locks -\n6b/1\n'),
+                             ('open-xy.control', 'engine 36 locks M\n/0\n')]:
+            for value in (None, {'version': 2}):
+                with self.subTest(section=name, value=value):
+                    sections = self.document['sections'].copy()
+                    if value is None:
+                        del sections[name]
+                    else:
+                        sections[name] = value
+                    self.file.write_bytes(edited(self.document, sections=sections))
+                    self.assertEqual(self.invoke('inspect').stdout, result)
+
+    def test_writer_keeps_only_last_foreign_values_and_drops_invalid_input(self):
+        extra = [('z.last', '{"version": 2, "text": "first"}'), ('a.first', '{"version": 4}'),
+                 ('z.l\\u0061st', '{"version": 3, "text": "last"}'),
+                 ('open-xy.future', '{"version": 1}')]
+        self.file.write_bytes(raw_companion([], extra))
+        self.invoke()
+        sections = parse(self.file.read_bytes())['sections']
+        self.assertEqual(list(sections), ['a.first', 'open-xy.control', MACHINES, 'z.last'])
+        self.assertEqual(sections['z.last'], {'version': 3, 'text': 'last'})
+        self.assertEqual(sections['a.first'], {'version': 4})
+        self.file.write_bytes(self.file.read_bytes() + b'{}')
+        self.invoke()
+        self.assertEqual(self.file.read_bytes(), companion(self.song.read_bytes(), SAVED, kept={'morph': b'stat\xff'}))
+
+    def test_failed_companion_update_keeps_the_prior_file_and_reports_partial_save(self):
+        prior = self.file.read_bytes()
+        for failure in ('old-open', 'old-read', 'old-close', 'allocate', 'project-read', 'project-close',
+                        'stage-open', 'stage-write', 'stage-close', 'stage-mismatch', 'stage-corrupt',
+                        'backup-open', 'backup-write', 'backup-close', 'backup-mismatch',
+                        'publish-open', 'publish-write', 'publish-close', 'publish-corrupt'):
+            with self.subTest(failure=failure):
+                self.song.write_bytes(PROJECT)
+                run = self.invoke(OPXY_TEST_PROJECT_FAILURE=failure)
+                self.assertNotEqual(self.song.read_bytes(), PROJECT)
+                self.assertEqual(self.file.read_bytes(), prior)
+                self.assertIn('Project saved; companion save failed', run.stderr)
+                # Only a closed, verified stage is a recovery copy. The old file
+                # is no longer bound to the project, even after a good restore.
+                if failure.startswith(('backup-', 'publish-')):
+                    stage = self.song.with_suffix('.oxy.new')
+                    saved = parse(stage.read_bytes())
+                    self.assertEqual(saved_numbers(saved, self.song.read_bytes()), SAVED)
+                    self.assertEqual(saved['sections']['someone.tuning'], self.document['sections']['someone.tuning'])
+                    stage.unlink()
+                self.assertEqual(list(self.file.parent.glob('*.oxy.*')), [])
+
+    def test_restored_publish_reloads_and_preserves_foreign_bytes_on_the_next_changed_save(self):
+        foreign = br'{"version" : 3,"name":"caf\u00e9","scale":[0,2.00,4e0]}'
+        original = raw_companion([], [('someone.tuning', foreign.decode())])
+        self.file.write_bytes(original)
+        self.assertIn('Project saved; companion save failed', self.invoke(OPXY_TEST_PROJECT_FAILURE='publish-write').stderr)
+        changed = self.song.read_bytes()
+        self.assertNotEqual(changed, PROJECT)
+        self.assertEqual(self.file.read_bytes(), original)
+        stage = self.song.with_suffix('.oxy.new')
+        staged = stage.read_bytes()
+        self.assertIn(foreign, staged)
+        self.assertEqual(saved_numbers(parse(staged), changed), SAVED)
+        recovered = self.invoke('read', OPXY_TEST_PROJECT_FAILURE='single-pool').stdout
+        self.assertEqual(self.invoke(result=0).stderr, '')
+        self.assertEqual(stage.read_bytes(), staged)
+        self.assertEqual(self.file.read_bytes(), original)
+        self.assertEqual(self.song.read_bytes(), changed)
+        self.assertEqual(self.invoke(OPXY_TEST_CHANGED_PROJECT='1', OPXY_TEST_PROJECT_FAILURE='single-pool').stderr, '')
+        self.assertNotEqual(self.song.read_bytes(), changed)
+        published = self.file.read_bytes()
+        self.assertIn(foreign, published)
+        self.assertEqual(saved_numbers(parse(published), self.song.read_bytes()), SAVED)
+        self.assertEqual(recovered, '73746174ff/5\n')
+        self.assertEqual(self.invoke('read').stdout, recovered)
+        self.assertFalse(stage.exists())
+        self.assertFalse(self.song.with_suffix('.oxy.bak').exists())
+
+    def test_failed_recovery_keeps_the_stage_and_retries_only_while_it_matches(self):
+        prior = self.file.read_bytes()
+        stage = self.song.with_suffix('.oxy.new')
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                self.song.write_bytes(PROJECT)
+                self.file.write_bytes(prior)
+                self.invoke(OPXY_TEST_PROJECT_FAILURE='publish-corrupt')
+                new = stage.read_bytes()
+                self.assertEqual(parse(new)['sections']['someone.tuning'], self.document['sections']['someone.tuning'])
+                change = {'OPXY_TEST_CHANGED_PROJECT': '1'} if changed else {}
+                again = self.invoke(OPXY_TEST_PROJECT_FAILURE='publish-write', **change)
+                self.assertIn('Project saved; companion save failed', again.stderr)
+                self.assertEqual(self.file.read_bytes(), prior)
+                self.assertEqual(stage.read_bytes(), new)
+                if changed:
+                    self.assertEqual(self.invoke('read').stdout, '/0\n')
+                    self.assertIn('Project saved; companion save failed', self.invoke(**change).stderr)
+                    self.assertEqual(self.file.read_bytes(), prior)
+                    self.assertEqual(stage.read_bytes(), new)
+                    stage.unlink()
+                else:
+                    self.assertEqual(self.invoke('read').stdout, '73746174ff/5\n')
+                    self.assertEqual(self.invoke().stderr, '')
+                    self.assertEqual(self.file.read_bytes(), new)
+                    self.assertFalse(stage.exists())
+
+    def test_recovery_requires_a_whole_match_and_yields_to_a_matching_primary(self):
+        stage = self.song.with_suffix('.oxy.new')
+        match = self.file.read_bytes()
+        stale = edited(self.document, project=binding(bytes(reversed(PROJECT))))
+        self.file.write_bytes(stale)
+        for candidate in (stale, match + b'{}', match.ljust(LIMIT + 1)):
+            with self.subTest(size=len(candidate)):
+                stage.write_bytes(candidate)
+                self.assertEqual(self.invoke('inspect').stdout, 'engine 45 locks -\n/0\n')
+                self.assertIn('Project saved; companion save failed', self.invoke().stderr)
+                self.assertEqual(stage.read_bytes(), candidate)
+                self.assertEqual(self.file.read_bytes(), stale)
+                self.song.write_bytes(PROJECT)
+        stage.write_bytes(match)
+        backup = self.song.with_suffix('.oxy.bak')
+        backup.write_bytes(stale)
+        self.assertEqual(self.invoke('inspect').stdout, 'engine 45 locks -\n/0\n')
+        self.assertIn('Project saved; companion save failed', self.invoke().stderr)
+        self.assertEqual(backup.read_bytes(), stale)
+        self.assertEqual(stage.read_bytes(), match)
+        self.assertEqual(self.file.read_bytes(), stale)
+        backup.unlink()
+        self.song.write_bytes(PROJECT)
+        self.assertEqual(self.invoke('inspect').stdout, 'engine 36 locks M\n6b/1\n')
+        primary = companion(PROJECT, SAVED, kept={'morph': b'p'})
+        self.file.write_bytes(primary)
+        self.assertEqual(self.invoke('inspect').stdout, 'engine 45 locks -\n70/1\n')
+        self.assertIn('Project saved; companion save failed', self.invoke().stderr)
+        self.assertEqual(self.file.read_bytes(), primary)
+        self.assertEqual(stage.read_bytes(), match)
+
+    def test_stage_matching_only_the_next_project_is_not_published(self):
+        prior = self.file.read_bytes()
+        self.invoke(OPXY_TEST_PROJECT_FAILURE='publish-write')
+        data = self.song.read_bytes()
+        stage = self.song.with_suffix('.oxy.new')
+        staged = stage.read_bytes()
+        self.song.write_bytes(bytes(reversed(data)))
+        self.assertEqual(self.invoke('read').stdout, '/0\n')
+        self.assertIn('Project saved; companion save failed', self.invoke().stderr)
+        self.assertEqual(self.song.read_bytes(), data)
+        self.assertEqual(self.file.read_bytes(), prior)
+        self.assertEqual(stage.read_bytes(), staged)
+
+    def test_lone_stage_after_first_publication_failure_is_recoverable(self):
+        self.file.unlink()
+        self.assertIn('Project saved; companion save failed', self.invoke(OPXY_TEST_PROJECT_FAILURE='publish-write').stderr)
+        self.assertFalse(self.file.exists())
+        stage = self.song.with_suffix('.oxy.new')
+        self.assertEqual(saved_numbers(parse(stage.read_bytes()), self.song.read_bytes()), SAVED)
+        self.assertEqual(self.invoke('read').stdout, '73746174ff/5\n')
+        self.assertEqual(self.invoke(OPXY_TEST_CHANGED_PROJECT='1').stderr, '')
+        self.assertEqual(saved_numbers(parse(self.file.read_bytes()), self.song.read_bytes()), SAVED)
+        self.assertFalse(stage.exists())
+
+    def test_oversized_merge_is_not_a_license_to_drop_foreign_state(self):
+        raw = raw_companion([], [('someone.data', '{"version":1,"payload":""}')])
+        raw = raw.replace(b'"payload":""', b'"payload":"' + b'x' * (LIMIT - len(raw)) + b'"')
+        self.assertEqual(len(raw), LIMIT)
+        self.file.write_bytes(raw)
+        self.assertIn('Project saved; companion save failed', self.invoke().stderr)
+        self.assertEqual(self.file.read_bytes(), raw)
+
+    def test_never_truncate_an_oversized_prior_file_or_a_lone_recovery_copy(self):
+        prior = self.file.read_bytes()
+        for suffix in ('.oxy.new', '.oxy.bak'):
+            with self.subTest(suffix=suffix):
+                self.song.write_bytes(PROJECT)
+                pending = self.song.with_suffix(suffix)
+                pending.write_bytes(b'pending recovery')
+                self.assertIn('Project saved; companion save failed', self.invoke().stderr)
+                self.assertEqual(pending.read_bytes(), b'pending recovery')
+                self.assertEqual(self.file.read_bytes(), prior)
+                pending.unlink()
+        self.song.write_bytes(PROJECT)
+        oversized = prior.ljust(LIMIT + 1)
+        self.file.write_bytes(oversized)
+        self.assertIn('Project saved; companion save failed', self.invoke().stderr)
+        self.assertEqual(self.file.read_bytes(), oversized)
+
+    def test_interrupted_or_failed_restore_leaves_both_verified_copies_and_blocks_retry(self):
+        prior = self.file.read_bytes()
+        for failure in ('interrupted', 'failed-restore'):
+            with self.subTest(failure=failure):
+                self.song.write_bytes(PROJECT)
+                self.file.write_bytes(prior)
+                run = subprocess.run([str(self.writer), str(self.song), '1'], capture_output=True, text=True,
+                                     env=dict(os.environ, OPXY_TEST_PROJECT_FAILURE=failure), timeout=10)
+                self.assertEqual(run.returncode, 17 if failure == 'interrupted' else 0)
+                backup, stage = (self.song.with_suffix(suffix) for suffix in ('.oxy.bak', '.oxy.new'))
+                self.assertEqual(backup.read_bytes(), prior)
+                new = stage.read_bytes()
+                self.assertEqual(saved_numbers(parse(new), self.song.read_bytes()), SAVED)
+                self.assertIn('Project saved; companion save failed', self.invoke().stderr)
+                self.assertEqual(backup.read_bytes(), prior)
+                self.assertEqual(stage.read_bytes(), new)
+                # Recovery does not depend on any in-memory state of the interrupted process.
+                stage.replace(self.file)
+                self.assertEqual(self.invoke('read').stdout, '73746174ff/5\n')
+                backup.unlink()
+
+
 # The reader fixture's firmware (tests/fixtures/project_load.cpp): what each machine is here.
 HERE = {'fm2op': {'engine': 35, 'page': 60}, 'karplus': {'engine': 41, 'page': 90},
         'macroosc': {'engine': 36, 'page': 61}, 'pingpong': {'effect': 40, 'page': 21},

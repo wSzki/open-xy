@@ -1,25 +1,22 @@
 // Stock OS 1.2.1 project companions (docs/projects.md). Stock saves every project,
 // the workspace included, through one call of save(project, path) (8d599074, from
-// 8d585eda). After a save that succeeds, the hook writes the .oxy beside the .xy: the
-// saved file's size and CRC-32, then this firmware's machine numbers, in the canonical
-// form tooling/projects.py writes. It runs where stock saves, never on the audio role.
-// A failure leaves the previous companion, which no longer matches, or a partial
-// one; readers ignore both. What track control machines keep (open-xy.control, which
-// sorts before open-xy.machines) comes from the control service, through startup.cpp,
-// which writes nothing in a build without it.
+// 8d585eda). Check the old project's binding before stock changes it. After a
+// successful save, stage the new binding, the SDK sections and only the other
+// owners' matching sections. Never replace the old file without a verified copy.
+// The optional control and lock services share the same bounded output stream.
 //
 // Stock loads every project, the workspace included, through load_project (8d5890b0),
 // which deserializes the file into the inactive project buffer with one call of
 // deserialize(project, path) (8d599b10, from 8d58913e), then validates it and makes it
 // pending. That call is hooked too: after a load that succeeds, the reader opens the
-// .oxy beside the .xy, requires its binding to match the file's size and CRC-32, and
+// .oxy beside the .xy (or a matching recovery copy), checks its size and CRC-32, and
 // maps each number its open-xy.machines section lists, by machine ID, to this
 // firmware's number in every pattern of the instrument tracks and the CV track
 // (engines, aux_tracks.cpp) and send tracks (effects), and a machine this firmware
 // lacks to Prism (18, also what stock keeps on the CV track) or no effect. Any
 // problem leaves the project as saved; the load never fails because of its companion.
-// Then track control machines get back what they kept, through startup.cpp, which
-// does nothing in a build without the control service.
+// The control service receives the decoded entries from this same parse only
+// after the entire document and its binding have been accepted.
 //
 // SDK step locks (lock_handles.cpp, linked with a padMix kit, a Shift-row synth or a
 // drumline_page extension) keep their values in
@@ -28,20 +25,24 @@
 // section's pool into a staged pool, and the locks service then clears every handle the
 // loaded project holds that a valid, matching section did not give values for.
 #include "project_companion.hpp"
+#include "project_files.hpp"
 #include "machine_record.hpp"
 #include "stock.hpp"
+#include <opxy/track_control.hpp>
 #include "master_processor.hpp"
 namespace master_processor = opxy::platform::master_processor;
 
 using opxy::u32;
+using opxy::u8;
+using opxy::platform::CompanionDigest;
+using opxy::platform::CompanionWriter;
+using opxy::platform::kCompanionLimit;
 using opxy::i32;
 using opxy::platform::CompanionMachine;
 using opxy::platform::stock;
 
 extern "C" u32 sdk_project_save(void* project, const char* path) __asm__("sdk_project_save");
 extern "C" u32 sdk_project_load(void* project, const char* path) __asm__("sdk_project_load");
-// The control service's sections, or nothing: generated in startup.cpp.
-extern "C" u32 sdk_project_kept(void* file) __asm__("sdk_project_kept");
 extern "C" void sdk_project_loaded(const char* path) __asm__("sdk_project_loaded");
 // The step locks service's section (lock_handles.hpp), or nothing: generated in startup.cpp.
 extern "C" u32 sdk_project_locks_size(void* project, u32 budget) __asm__("sdk_project_locks_size");
@@ -49,8 +50,6 @@ extern "C" void sdk_project_locks_write(void* file) __asm__("sdk_project_locks_w
 extern "C" void sdk_project_locks_begin() __asm__("sdk_project_locks_begin");
 extern "C" void sdk_project_locks_byte(u32 byte) __asm__("sdk_project_locks_byte");
 extern "C" void sdk_project_locks_loaded(void* project, u32 valid) __asm__("sdk_project_locks_loaded");
-// What open-xy.locks takes in the companion being written (project_companion.hpp).
-u32 sdk_companion_reserved;
 
 namespace {
 typedef void File;
@@ -64,19 +63,23 @@ u32 file_read(void* data, u32 size, u32 count, File* file) {
 u32 file_write(const void* data, u32 size, u32 count, File* file) {
     return stock<u32(const void*, u32, u32, File*)>(0x8fed0780)(data, size, count, file);
 }
-void file_close(File* file) { stock<int(File*)>(0x8fed00ae)(file); }
+// Both fread paths set bit 9 in the first halfword on an error, bit 8 on
+// EOF (8fed06ae..c2, 8fed1f1a..2a). A short read alone is not proof of EOF.
+bool file_error(File* file) { return (*static_cast<const volatile opxy::u16*>(file) & 0x200) != 0; }
+bool file_end(File* file) { return (*static_cast<const volatile opxy::u16*>(file) & 0x300) == 0x100; }
+bool file_close(File* file) { return stock<int(File*)>(0x8fed00ae)(file) == 0; }
+bool file_remove(const char* path) { return stock<u32(const char*)>(0x8c040c24)(path) != 0; }
 u32 save(void* project, const char* path) { return stock<u32(void*, const char*)>(0x8d599074)(project, path); }
 u32 deserialize(void* project, const char* path) {
     return stock<u32(void*, const char*)>(0x8d599b10)(project, path);
 }
 
 const u32 kPathBytes = 256;
-const u32 kTextBytes = 1024;  // the writer streams through it (Writer)
 const u32 kChunkBytes = 4096;
-// The writer's and the reader's buffers stay apart, so a save and a load never share one.
+// Keep the writer's paths across the stock call. Loads use their own scratch path.
 unsigned char chunk[kChunkBytes];
-char text[kTextBytes];
 char companion[kPathBytes];
+char stage_path[kPathBytes], backup_path[kPathBytes];
 unsigned char read_chunk[kChunkBytes];
 char read_companion_path[kPathBytes];
 u32 crc_table[256];
@@ -96,94 +99,245 @@ u32 crc32(u32 crc, const unsigned char* data, u32 count) {
     while (count--) crc = crc_table[(crc ^ *data++) & 0xff] ^ (crc >> 8);
     return ~crc;
 }
+} // namespace
 
-// The project's bytes as saved: false when it cannot be read back.
-bool measure(const char* path, unsigned char* buffer, u32& bytes, u32& crc) {
-    File* file = file_open(path, "rb");
-    if (!file) return false;
-    bytes = crc = 0;
-    for (u32 count; (count = file_read(buffer, 1, kChunkBytes, file)) != 0;) {
-        crc = crc32(crc, buffer, count);
-        bytes += count;
-    }
-    file_close(file);
-    return true;
+void CompanionDigest::add(const unsigned char* data, u32 count) {
+    crc = crc32(crc, data, count);
+    bytes += count;
 }
 
-// song.xy -> song.oxy; false for any other name.
-bool companion_path(const char* path, char* out) {
+unsigned char CompanionWriter::buffer_[1024];
+void CompanionWriter::flush() {
+    if (count_ && !failed) {
+        failed = file_write(buffer_, 1, count_, file_) != count_ || file_error(file_);
+        if (!failed) digest.add(buffer_, count_);
+    }
+    count_ = 0;
+}
+
+namespace {
+
+// A project may be larger than its companion. Reject overflow and incomplete
+// reads, including an error after a syntactically complete prefix.
+bool measure(const char* path, CompanionDigest& result, u32 limit = 0xffffffffu) {
+    File* file = file_open(path, "rb");
+    if (!file) return false;
+    bool ok = false;
+    for (;;) {
+        const u32 n = file_read(chunk, 1, kChunkBytes, file);
+        if (n > limit - result.bytes) break;
+        result.add(chunk, n);
+        if (n < kChunkBytes) {
+            ok = file_end(file);
+            break;
+        }
+    }
+    return file_close(file) && ok;
+}
+
+// song.xy -> song.oxy, song.oxy.new or song.oxy.bak.
+bool companion_path(const char* path, char* out, const char* suffix = "") {
     u32 length = 0;
-    while (path[length]) ++length;
-    if (length < 4 || length + 2 >= kPathBytes || path[length - 3] != '.' || path[length - 2] != 'x' ||
-        path[length - 1] != 'y')
+    while (length < kPathBytes && path[length]) ++length;
+    u32 extra = 0;
+    while (suffix[extra]) ++extra;
+    if (length < 4 || length + 2 + extra > kPathBytes || path[length - 3] != '.' ||
+        path[length - 2] != 'x' || path[length - 1] != 'y')
         return false;
     for (u32 i = 0; i < length - 2; ++i) out[i] = path[i];
     out[length - 2] = 'o';
     out[length - 1] = 'x';
     out[length] = 'y';
-    out[length + 1] = 0;
+    for (u32 i = 0; i <= extra; ++i) out[length + 1 + i] = suffix[i];
     return true;
 }
 
-// Streams the companion through `text`, a buffer at a time, so its size follows the
-// machines listed, not the buffer. As with one write, a card that fills part way leaves
-// a document the reader refuses whole: the project then loads as saved.
-class Writer {
+// Use the same nonfatal locked pool as voice_heap.hpp, not the optional
+// sample service or stock's fatal malloc. No allocation for a machine-only file.
+u8* scratch() {
+    const u32 heap = 0x08036aa4;
+    const u32 mutex = opxy::platform::word(heap);
+    if (!mutex) return nullptr;
+    stock<void(u32, i32)>(0x8c03e6f4)(mutex, -1);
+    void* block = stock<void*(u32, u32)>(0x8c048788)(opxy::platform::word(heap + 4), kCompanionLimit);
+    stock<void(u32, u32, u32, u32)>(0x8c03e9c8)(mutex, 0, 0, 0);
+    return static_cast<u8*>(block);
+}
+
+bool same(const u8* a, const u8* b, u32 count) {
+    for (u32 i = 0; i < count; ++i)
+        if (a[i] != b[i]) return false;
+    return true;
+}
+
+// One pool for decoded controls on load or foreign sections on save. It also
+// holds empty records for section verdicts. Section names contain a dot, so
+// they cannot collide with machine IDs or the two-byte aux indices.
+class Staging {
 public:
-    explicit Writer(File* file) : file_(file) {}
-    void put(const char* s) { while (*s) byte(*s++); }
-    void byte(char c) {
-        if (length_ == kTextBytes) flush();
-        text[length_++] = c;
+    Staging() = default;
+    Staging(const Staging&) = delete;
+    Staging& operator=(const Staging&) = delete;
+    ~Staging() { if (data_) stock<void(void*)>(0x8d4d2910)(data_); }
+    void reset() {
+        size = start = count = 0;
+        first_invalid = kCompanionLimit;
     }
-    void flush() {
-        if (length_) file_write(text, length_, 1, file_);
-        length_ = 0;
+    bool failed = false;
+
+    // Starts a record: its name, a validity byte and a count, then its payload.
+    bool begin(const u8* name, u32 length, u32 capacity) {
+        if (!data_ && !failed && !(data_ = scratch())) failed = true;
+        if (failed || length > 0xff || size + length + 4 > kCompanionLimit) return failed = true, false;
+        start = size;
+        capacity_ = capacity < kCompanionLimit - size - length - 4 ? capacity : kCompanionLimit - size - length - 4;
+        data_[size++] = static_cast<u8>(length);
+        for (u32 i = 0; i < length; ++i) data_[size++] = name[i];
+        data_[size++] = 1;  // valid until the caller says otherwise
+        data_[size++] = 0;  // the payload's bytes, filled in by end
+        data_[size++] = 0;
+        count = 0;
+        return true;
     }
-    void number(u32 v) {
-        char digits[10];
-        u32 count = 0;
-        do { digits[count++] = static_cast<char>('0' + v % 10); v /= 10; } while (v);
-        while (count) byte(digits[--count]);
+    bool put(u8 b) {
+        if (failed || count == capacity_) return false;
+        data_[start + 1 + data_[start] + 3 + count++] = b;
+        return true;
     }
-    void hex(u32 v) {
-        for (int shift = 28; shift >= 0; shift -= 4) byte("0123456789abcdef"[(v >> shift) & 15]);
+    // An invalid section shadows its predecessor without keeping the payload.
+    void end(bool valid) {
+        if (failed) return;
+        if (!valid) {
+            if (start < first_invalid) first_invalid = start;
+            count = 0;
+        }
+        const u32 header = start + 1 + data_[start];
+        data_[header] = valid ? 1 : 0;
+        data_[header + 1] = static_cast<u8>(count);
+        data_[header + 2] = static_cast<u8>(count >> 8);
+        size = header + 3 + count;
+        count = 0;
+    }
+    // A bad control shadows an earlier entry with no data, not a document veto.
+    void end_control(bool decoded) {
+        if (!decoded) count = 0;
+        end(true);
+    }
+
+    struct Record {
+        const u8* name;
+        u32 length;
+        const u8* data;
+        u32 count;
+        bool valid;
+    };
+    bool read(u32& at, Record& r) const {
+        if (at + 4 > size) return false;
+        r.length = data_[at];
+        r.name = data_ + at + 1;
+        const u32 header = at + 1 + r.length;
+        r.valid = data_[header] != 0;
+        r.count = data_[header + 1] | static_cast<u32>(data_[header + 2]) << 8;
+        r.data = data_ + header + 3;
+        at = header + 3 + r.count;
+        return true;
+    }
+    // The last value given for a name, as json reads a repeated key.
+    Record find(const u8* name, u32 length, u32 from, u32 to) const {
+        Record found = {nullptr, 0, nullptr, 0, false};
+        for (u32 at = from; at < to && at < size;) {
+            Record r;
+            if (!read(at, r)) break;
+            if (r.length == length && same(r.name, name, length)) found = r;
+        }
+        return found;
+    }
+    u32 mark() const { return size; }
+    // Only track section names that had an invalid occurrence. A later valid
+    // occurrence repairs it. Individual controls have no document-wide veto.
+    void verdict(const u8* name, u32 length, bool valid) {
+        if (valid && !find(name, length, first_invalid, size).name) return;
+        if (begin(name, length, 0)) end(valid);
+    }
+    bool all_valid() const {
+        for (u32 at = first_invalid; at < size;) {
+            Record r;
+            if (!read(at, r) || (!r.valid && !find(r.name, r.length, at, size).valid)) return false;
+        }
+        return true;
+    }
+    // Another owner's sections in key order, before or after this firmware's
+    // own. Their values keep the exact bytes they were read with.
+    void write(CompanionWriter& w, bool first) const {
+        const u8* last = nullptr;
+        u32 last_length = 0;
+        for (;;) {
+            Record next = {nullptr, 0, nullptr, 0, false};
+            for (u32 at = 0; at < size;) {
+                Record r;
+                if (!read(at, r)) return;
+                if (!r.count || before_ours(r) != first) continue;  // no verdict-only records
+                if (last && !less(last, last_length, r.name, r.length)) continue;
+                if (!next.name || !less(next.name, next.length, r.name, r.length)) next = r;
+            }
+            if (!next.name || w.failed) return;
+            if (!first) w.put(",\n");
+            w.put("    \"");
+            for (u32 i = 0; i < next.length; ++i) w.byte(static_cast<char>(next.name[i]));
+            w.put("\": ");
+            for (u32 i = 0; i < next.count; ++i) w.byte(static_cast<char>(next.data[i]));
+            if (first) w.put(",\n");
+            last = next.name;
+            last_length = next.length;
+        }
     }
 
 private:
-    File* file_;
-    u32 length_ = 0;
+    static bool less(const u8* a, u32 al, const u8* b, u32 bl) {
+        u32 i = 0;
+        for (; i < al && i < bl; ++i)
+            if (a[i] != b[i]) return a[i] < b[i];
+        return al < bl;
+    }
+    // Whether a name sorts before "open-xy.", so before every one of ours.
+    static bool before_ours(const Record& r) {
+        static const u8 prefix[] = "open-xy.";
+        return less(r.name, r.length, prefix, sizeof prefix - 1);
+    }
+
+    u8* data_ = nullptr;
+    u32 size = 0, start = 0, count = 0, capacity_ = 0;
+    u32 first_invalid = kCompanionLimit;  // no verdict scans for the usual all-valid document
 };
+
+// Valid only during the synchronous stock load callback.
+const Staging* delivering;
 
 // What the companion's sections besides open-xy.control and open-xy.locks may take: its
 // envelope, open-xy.master-filter and each machine open-xy.machines lists.
 u32 locks_budget() {
     // A save may come before startup has built the machine tables; this builds them first.
     sdk_machine_tables();
-    const u32 kFixedBytes = 2048, kEntryBytes = 128, kLimit = 64 * 1024;
+    const u32 kFixedBytes = 2048, kEntryBytes = 128;
     u32 rest = kFixedBytes;
     for (const CompanionMachine* m = sdk_companion_machines; m->id; ++m) rest += kEntryBytes;
-    return rest < kLimit ? kLimit - rest : 0;
+    return rest < kCompanionLimit ? kCompanionLimit - rest : 0;
 }
 
-void write_companion(void* project, u32 bytes, u32 crc) {
-    File* file = file_open(companion, "wb");
-    if (!file) return;
-    // open-xy.locks, after its garbage collection: its size first, then the sections
-    // in order, open-xy.control leaving room for it.
+bool write_companion(void* project, CompanionDigest binding, const Staging& foreign, const char* out,
+                     CompanionDigest& written) {
+    File* file = file_open(out, "wb");
+    if (!file) return false;
     const u32 locks = sdk_project_locks_size(project, locks_budget());
-    sdk_companion_reserved = locks;
-    Writer w(file);
+    CompanionWriter w(file);
     w.put("{\n  \"format\": \"open-xy-project\",\n  \"project\": {\n    \"bytes\": ");
-    w.number(bytes);
+    w.number(binding.bytes);
     w.put(",\n    \"crc32\": \"");
-    w.hex(crc);
+    w.hex(binding.crc);
     w.put("\"\n  },\n  \"sections\": {\n");
-    // Track control's section goes here, before open-xy.machines, written to the file directly.
-    w.flush();
-    sdk_project_kept(file);
-    if (locks) sdk_project_locks_write(file);
-    sdk_companion_reserved = 0;
+    foreign.write(w, true);
+    sdk_project_kept(&w);
+    if (locks) sdk_project_locks_write(&w);
     w.put("    \"open-xy.machines\": {\n      \"machines\": {");
     u32 listed = 0;
     for (const CompanionMachine* m = sdk_companion_machines; m->id; ++m) {
@@ -211,15 +365,126 @@ void write_companion(void* project, u32 bytes, u32 crc) {
         }
         w.put("}\n    }");
     }
+    foreign.write(w, false);
     w.put("\n  },\n  \"version\": 1\n}\n");
     w.flush();
+    written = w.digest;
+    return file_close(file) && !w.failed;
+}
+
+bool exists(const char* path) {
+    File* file = file_open(path, "rb");
+    if (!file) return false;
     file_close(file);
+    return true;
+}
+
+bool matches(const char* path, CompanionDigest expected) {
+    CompanionDigest actual;
+    return measure(path, actual, expected.bytes) && actual == expected;
+}
+
+// Stock 1.2.1 supports append/create without truncation (8fed0d70..df0),
+// not exclusive creation. Under the single GUI writer, refuse even an
+// unreadable file unless we can subsequently prove it empty before opening wb.
+bool reserve(const char* path) {
+    if (exists(path)) return false;
+    File* file = file_open(path, "ab");
+    if (!file) return false;
+    const bool closed = file_close(file);
+    if (!matches(path, CompanionDigest())) return false;
+    if (!closed) file_remove(path);
+    return closed;
+}
+
+// Both source and closed destination must match the admitted bytes.
+bool copy_verified(const char* from, const char* to, CompanionDigest expected) {
+    File* in = file_open(from, "rb");
+    if (!in) return false;
+    File* out = file_open(to, "wb");
+    if (!out) {
+        file_close(in);
+        return false;
+    }
+    CompanionDigest copied;
+    bool ok = true;
+    for (;;) {
+        const u32 n = file_read(chunk, 1, kChunkBytes, in);
+        if (!n) {
+            ok = file_end(in);
+            break;
+        }
+        if (n > expected.bytes - copied.bytes || file_write(chunk, 1, n, out) != n) {
+            ok = false;
+            break;
+        }
+        copied.add(chunk, n);
+        if (n < kChunkBytes) {
+            ok = file_end(in);
+            break;
+        }
+    }
+    const bool written = ok && !file_error(out);
+    const bool input_closed = file_close(in);
+    return file_close(out) && input_closed && written && copied == expected && matches(to, expected);
+}
+
+// Stock's report of a save that succeeded where its companion did not.
+void notify(const char* text) { stock<void(const char*, u32, u32, u32)>(0x8d549168)(text, 1, 0, 0x3f000000u); }
+const char kPartialSave[] = "Project saved; companion save failed";
+
+struct Previous {
+    bool replacing = false;
+    CompanionDigest primary, staged;
+};
+
+// The closed stage is verified, and a missing primary has been reserved.
+// Keep the stage on every failure, even if restoration succeeds: the old
+// companion may no longer match the project stock just saved.
+bool publish_staged(CompanionDigest staged, const Previous& previous) {
+    if (previous.replacing) {
+        if (!reserve(backup_path)) return false;
+        if (!copy_verified(companion, backup_path, previous.primary) || !matches(companion, previous.primary)) {
+            file_remove(backup_path);
+            return false;
+        }
+    }
+    const bool published = copy_verified(stage_path, companion, staged);
+    if (!published) {
+        if (previous.replacing && !matches(companion, previous.primary) &&
+            !copy_verified(backup_path, companion, previous.primary)) return false;
+        if (!previous.replacing) file_remove(companion);
+    }
+    if (previous.replacing && !file_remove(backup_path)) return false;
+    return published && file_remove(stage_path);
+}
+
+bool update_companion(void* project, CompanionDigest binding, const Staging& foreign,
+                      Previous& previous, bool recovering) {
+    if (exists(backup_path)) return false;
+    if (recovering && !matches(stage_path, previous.staged)) return false;
+    // An open failure is not proof that the primary is absent. Prove that
+    // before staging a new file which could otherwise omit its foreign data.
+    if (!previous.replacing && !reserve(companion)) return false;
+    if (recovering) {
+        // Finish the old transaction first. Only a verified primary frees
+        // .new for the next binding, which may have changed again.
+        if (!publish_staged(previous.staged, previous)) return false;
+        previous.primary = previous.staged;
+        previous.replacing = true;
+    }
+    if (reserve(stage_path)) {
+        CompanionDigest staged;
+        if (write_companion(project, binding, foreign, stage_path, staged) && matches(stage_path, staged))
+            return publish_staged(staged, previous);
+        file_remove(stage_path);
+    }
+    if (!previous.replacing) file_remove(companion);
+    return false;
 }
 
 // Reading, as tooling/projects.py parse() and translation() do. The document streams
-// through read_chunk, so a companion of up to 64 KiB needs no buffer of its size. A
-// repeated key counts once, its last value deciding, as Python's json reads it.
-const u32 kCompanionLimit = 64 * 1024;
+// through read_chunk. Repeated keys count once, their last value deciding.
 // The relocated engine and effect records (docs/abi-1.2.1.md, tooling/stock_tables.py):
 // no registered engine or effect number lies outside its table.
 const u32 kNumbers = 256;
@@ -239,9 +504,6 @@ const u32 kMachineBytes = 15;
 // Distinct machine IDs one section may list (tooling/projects.py MACHINE_LIMIT): more than
 // one firmware can number (test_stock_tables), so it reads every companion it writes.
 const u32 kMachines = 256;
-// Other owners' sections invalid at once, each awaiting a repeat of its name that
-// replaces it; more refuse the companion.
-const u32 kInvalidSections = 4;
 
 // Old number -> this firmware's number, kUnlisted, or the fallback, for engines (tracks
 // 0-7) and effects (send tracks 14 and 15), which share the pattern field.
@@ -260,32 +522,45 @@ u32 listed_count;
 
 class Source {
 public:
-    explicit Source(File* file) : file_(file) {}
+    Source(File* file, CompanionDigest* digest) : file_(file), digest_(digest) {}
     // The next byte, or -1 at the end or past the 64 KiB limit.
     int peek() {
         if (at_ == have_) {
             if (ended_) return -1;
             at_ = 0;
-            have_ = file_read(read_chunk, 1, kChunkBytes, file_);
+            const u32 left = kCompanionLimit - total_;
+            have_ = file_read(read_chunk, 1, left < kChunkBytes ? left + 1 : kChunkBytes, file_);
             total_ += have_;
-            if (!have_ || total_ > kCompanionLimit) {
+            if (!have_ || total_ > kCompanionLimit || file_error(file_)) {
                 ended_ = true;
-                over_ = total_ > kCompanionLimit;
+                over_ = total_ > kCompanionLimit || !file_end(file_);
                 have_ = 0;
                 return -1;
             }
+            if (digest_) digest_->add(read_chunk, have_);
         }
         return read_chunk[at_];
     }
     int next() {
         const int c = peek();
-        if (c >= 0) ++at_;
+        if (c >= 0) {
+            if (staging && !staging->put(static_cast<u8>(c))) staging->failed = true;
+            ++at_;
+        }
         return c;
     }
     bool over() const { return over_; }
+    // The value the reader is consuming goes to the staging record opened for it.
+    Staging* staging = nullptr;
+    bool finish() {
+        staging = nullptr;
+        while (peek() >= 0) at_ = have_;
+        return !over_;
+    }
 
 private:
     File* file_;
+    CompanionDigest* digest_;
     u32 at_ = 0, have_ = 0, total_ = 0;
     bool ended_ = false, over_ = false;
 };
@@ -315,7 +590,11 @@ struct Number {
 // A strict JSON (RFC 8259) reader over the stream, building no document tree.
 class Parser {
 public:
-    explicit Parser(File* file) : source_(file) {}
+    explicit Parser(File* file, CompanionDigest* digest = nullptr) : source_(file, digest) {}
+    void record(Staging* staging) {
+        source_.staging = staging;
+    }
+    bool finish() { return source_.finish(); }
 
     int peek() {
         for (int c = source_.peek(); c == ' ' || c == '\t' || c == '\n' || c == '\r'; c = source_.peek())
@@ -741,27 +1020,12 @@ bool binding_member(Parser& p, u32& bytes, u32& crc, bool& valid) {
     return read;
 }
 
-// Any other owner's section: false only for malformed JSON; `ok` says it is an object
-// with a positive integer version.
-bool other_section(Parser& p, bool& ok) {
-    ok = false;
-    if (p.peek() != '{') return p.skip();
-    bool positive = false;
-    u32 version = 0;
-    const bool read = p.object([&](const Text& field) {
-        if (!field.is("version")) return p.skip();
-        return p.natural(version, positive);
-    });
-    ok = positive && version >= 1;
-    return read;
-}
-
 master_processor::State master_state;
 bool master_applies;
 master_processor::State parsed_master[master_processor::max_processors+1];
-bool master_values_ok[master_processor::max_processors+1];
+u32 bad_master_values[master_processor::max_processors+1];
 void master_defaults() {
-    for(u32 i=0;i<=master_processor::max_processors;++i){parsed_master[i]=master_processor::defaults(i);master_values_ok[i]=true;}
+    for(u32 i=0;i<=master_processor::max_processors;++i){parsed_master[i]=master_processor::defaults(i);bad_master_values[i]=0;}
     master_state=master_processor::defaults();
 }
 bool master_section(Parser& p,bool& valid) {
@@ -774,7 +1038,7 @@ bool master_section(Parser& p,bool& valid) {
         if(key.is("sweep"))return p.natural(sweep,sweep_ok);
         if(key.is("parameters")) {
             master_defaults();
-            if(p.peek()!='{'){for(u32 i=0;i<=master_processor::max_processors;++i)master_values_ok[i]=false;return p.skip();}
+            if(p.peek()!='{'){for(auto& bad:bad_master_values)bad=~0u;return p.skip();}
             return p.object([&](const Text& id){
                 // Keep bounded candidate values until processor identity is known;
                 // JSON field order must not select another processor's parameter map.
@@ -783,8 +1047,11 @@ bool master_section(Parser& p,bool& valid) {
                     u32 count=0;const auto* params=master_processor::parameters(count,t ? t : 1);
                     for(u32 i=0;i<count;++i)if(id.is(params[i].id)) {
                         if(!matched){matched=true;if(!p.natural(value,ok))return false;}
-                        if(!ok || value>0x7fffffffu)master_values_ok[t]=false;
-                        else parsed_master[t].values[i]=static_cast<i32>(value);
+                        if(!ok || value>0x7fffffffu) bad_master_values[t] |= 1u << i;
+                        else {
+                            bad_master_values[t] &= ~(1u << i);
+                            parsed_master[t].values[i]=static_cast<i32>(value);
+                        }
                     }
                 }
                 return matched ? true : p.skip();
@@ -798,7 +1065,7 @@ bool master_section(Parser& p,bool& valid) {
         known_eq=id.is("eq");processor_ok=true;return true;
     });
     valid=version_ok && version>=1;
-    master_applies=valid && processor_ok && ((version==1 && sweep_ok && sweep<=1023) || (version==2 && (!available || master_values_ok[type])));
+    master_applies=valid && processor_ok && ((version==1 && sweep_ok && sweep<=1023) || (version==2 && (!available || !bad_master_values[type])));
     if(master_applies) {
         master_state=parsed_master[type];master_state.type=type;
         if(!available && !known_eq)master_state=master_processor::defaults();
@@ -812,15 +1079,15 @@ bool master_section(Parser& p,bool& valid) {
 // byte to the step locks service's staged pool; locks_ok says it was read whole. A newer
 // version is ignored.
 bool locks_ok;
-bool locks_section(Parser& p, bool& ok) {
+bool locks_section(Parser& p, bool& ok, bool load) {
     ok = locks_ok = false;
-    sdk_project_locks_begin();
+    if (load) sdk_project_locks_begin();
     if (p.peek() != '{') return p.skip();
     bool version_ok = false, pool_ok = false;
     u32 version = 0;
     const bool read = p.object([&](const Text& key) {
         if (key.is("version")) return p.natural(version, version_ok);
-        if (!key.is("pool")) return p.skip();
+        if (!load || !key.is("pool")) return p.skip();
         sdk_project_locks_begin();
         pool_ok = false;
         if (p.peek() != '"') return p.skip();
@@ -831,34 +1098,123 @@ bool locks_section(Parser& p, bool& ok) {
     return read;
 }
 
-// Other owners' sections whose last value so far is invalid, by name (at most
-// kKeyBytes, so held whole).
-Text invalid_sections[kInvalidSections];
-u32 invalid_count;
+// What one parsed companion applies or keeps: decided once, for the whole file.
+struct Acceptance {
+    bool machines = false;  // its machine numbers apply to this firmware
+};
 
-// Notes a section's validity under its name: false when too many are invalid at once.
-bool note_section(const Text& name, bool ok) {
-    u32 i = 0;
-    while (i < invalid_count && !(invalid_sections[i].length == name.length &&
-                                  equal(invalid_sections[i].bytes, name.bytes, name.length)))
-        ++i;
-    if (ok) {
-        if (i < invalid_count) invalid_sections[i] = invalid_sections[--invalid_count];
-        return true;
+// The entries of the last open-xy.control section, and whether it is version 1.
+bool control_current;
+u32 control_from, control_to, aux_from[16];
+const u32 kAuxWords = 8;
+
+// A track or pattern key as the canonical decimal it names, 0..15.
+bool aux_index(const Text& key, u8& out) {
+    for (u8 i = 0; i < 16; ++i) {
+        char text[3];
+        u32 n = 0;
+        if (i >= 10) text[n++] = static_cast<char>('0' + i / 10);
+        text[n++] = static_cast<char>('0' + i % 10);
+        if (n == key.length && equal(key.bytes, text, n)) {
+            out = i;
+            return true;
+        }
     }
-    if (i < invalid_count) return true;
-    if (invalid_count == kInvalidSections) return false;
-    invalid_sections[invalid_count++] = name;
-    return true;
+    return false;
 }
 
-// Reads the companion: true when it is valid and its machines section applies to this
-// firmware, the maps then filled, with the binding it gives.
-bool read_document(File* file, u32& bytes, u32& crc, bool& applies) {
-    Parser p(file);
-    bool format = false, version = false, binding = false, sections = false, valid = false;
-    applies=false;master_applies=false;master_defaults();
+// Every section must be an object with a positive integer version.
+bool other_section(Parser& p, bool& ok) {
+    ok = false;
+    if (p.peek() != '{') return p.skip();
+    bool positive = false;
+    u32 version = 0;
+    const bool read = p.object([&](const Text& field) {
+        if (!field.is("version")) return p.skip(kDepth - 1);
+        return p.natural(version, positive);
+    });
+    ok = positive && version >= 1;
+    return read;
+}
+
+// One entry's base64, decoded into its record: `exact` bytes and no more.
+bool control_string(Parser& p, Staging& s, u32 exact = 0) {
+    bool decoded = false;
+    u32 count = 0;
+    bool fits = true;
+    if (p.peek() != '"') {
+        if (!p.skip()) return false;
+        s.end_control(false);
+        return true;
+    }
+    const bool read = p.base64([&](u32 b) {
+        if (!fits) return;
+        if (!s.put(static_cast<u8>(b))) fits = false;
+        else ++count;
+    }, decoded);
+    s.end_control(read && decoded && fits && (!exact || count == exact));
+    return read;
+}
+
+// open-xy.control: what each track control machine keeps, by machine ID, and
+// each aux track pattern's stock controls. An entry that is not a base64 string
+// of the size its machine takes is skipped on its own, as the format says.
+bool control_section(Parser& p, Staging& s, bool& ok, bool load) {
+    ok = control_current = false;
+    control_from = control_to = s.mark();
+    for (auto& start : aux_from) start = s.mark();
+    if (p.peek() != '{') return p.skip();
+    bool version_ok = false;
+    u32 version = 0;
+    const bool read = p.object([&](const Text& key) {
+        if (key.is("version")) return p.natural(version, version_ok);
+        if (key.is("machines")) {
+            control_from = s.mark();
+            if (p.peek() != '{') return p.skip();
+            return p.object([&](const Text& id) {
+                if (!load || !machine_name(id) || !s.begin(reinterpret_cast<const u8*>(id.bytes), id.length,
+                                                           opxy::control::saved_capacity))
+                    return p.skip();
+                return control_string(p, s);
+            });
+        }
+        if (!key.is("aux")) return p.skip();
+        for (auto& start : aux_from) start = s.mark();
+        if (p.peek() != '{') return p.skip();
+        return p.object([&](const Text& track) {
+            u8 t;
+            if (!aux_index(track, t)) return p.skip();
+            aux_from[t] = s.mark();
+            if (p.peek() != '{') return p.skip();
+            return p.object([&](const Text& pattern) {
+                u8 key[2] = {t, 0};
+                if (!load || !aux_index(pattern, key[1])) return p.skip();
+                if (!s.begin(key, sizeof key, kAuxWords * 4)) return p.skip();
+                return control_string(p, s, kAuxWords * 4);
+            });
+        });
+    });
+    ok = version_ok && version >= 1;
+    control_current = ok && version == 1;
+    control_to = s.mark();
+    return read;
+}
+
+// Reads the companion once: true when it is valid as a whole file, `machines`
+// when its machine numbers apply here, and the binding it gives. Whatever the
+// hook keeps from it is staged as it streams; a refused file keeps nothing.
+bool read_document(File* file, Staging& s, Acceptance& accepted, CompanionDigest& bound,
+                   CompanionDigest* previous = nullptr) {
+    Parser p(file, previous);
+    bool format = false, version = false, binding = false, sections = false;
+    bool names_ok = true;
+    bool own_machines = true, own_locks = true, own_control = true, own_master = true;
+    accepted = Acceptance();
+    master_applies = false;
+    master_defaults();
     locks_ok = false;
+    control_current = false;
+    control_from = control_to = 0;
     clear_maps();
     const bool read = p.object([&](const Text& key) {
         if (key.is("format")) {
@@ -875,43 +1231,87 @@ bool read_document(File* file, u32& bytes, u32& crc, bool& applies) {
             version = version && number == 1;  // 0 is invalid; a newer envelope is ignored
             return true;
         }
-        if (key.is("project")) return binding_member(p, bytes, crc, binding);
+        if (key.is("project")) return binding_member(p, bound.bytes, bound.crc, binding);
         if (!key.is("sections")) return p.skip();
         // Only the last sections object counts.
-        applies = false;
-        master_applies=false;master_defaults();
+        accepted = Acceptance();
+        master_applies = false;
+        master_defaults();
         locks_ok = false;
-        valid = true;
-        invalid_count = 0;
+        control_current = false;
+        control_from = control_to = 0;
         clear_maps();
+        s.reset();
+        names_ok = true;
+        own_machines = own_locks = own_control = own_master = true;
         sections = p.peek() == '{';
         if (!sections) return p.skip();
-        bool machines_ok = true;
-        const bool members = p.object([&](const Text& name) {
+        return p.object([&](const Text& name) {
             if (!section_name(name)) {
-                valid = false;
+                names_ok = false;
                 return p.skip();
             }
-            if (name.is("open-xy.machines")) return machines_section(p, applies, machines_ok);
+            if (name.is("open-xy.machines")) return machines_section(p, accepted.machines, own_machines);
+            // Walk the same known objects in both modes. Only an unknown
+            // value consumes skip depth; a save never stages old SDK data.
+            if (name.is("open-xy.locks")) return locks_section(p, own_locks, !previous);
+            if (name.is("open-xy.control")) return control_section(p, s, own_control, !previous);
+            if (name.is("open-xy.master-filter")) return master_section(p, own_master);
+            const auto* id = reinterpret_cast<const u8*>(name.bytes);
+            const bool keep = previous && !(name.length >= 8 && equal(name.bytes, "open-xy.", 8));
+            if (keep) {
+                p.peek();  // omit whitespace before the section
+                if (!s.begin(id, name.length, kCompanionLimit)) return false;
+                p.record(&s);
+            }
             bool ok;
-            if (name.is("open-xy.locks")) {
-                if (!locks_section(p, ok)) return false;
-                if (!note_section(name, ok)) valid = false;
-                return true;
-            }
-            if(name.is("open-xy.master-filter") && master_processor::processor_count()) {
-                if(!master_section(p,ok))return false;
-                if(!note_section(name,ok))valid=false;
-                return true;
-            }
-            if (!other_section(p, ok)) return false;
-            if (!note_section(name, ok)) valid = false;
-            return true;
+            const bool parsed = other_section(p, ok);
+            if (keep) {
+                p.record(nullptr);
+                s.end(ok);
+            } else s.verdict(id, name.length, ok);
+            return parsed;
         });
-        valid = valid && machines_ok && !invalid_count;
-        return members;
     });
-    return read && p.end() && format && version && binding && sections && valid && (applies || master_applies);
+    const bool whole = read && p.end();
+    if (!p.finish()) s.failed = true;
+    return whole && !s.failed && format && version && binding && sections && names_ok &&
+           own_machines && own_locks && own_control && own_master && s.all_valid();
+}
+
+enum class Match { None, Primary, Stage, Failed };
+
+// Select against the project as it is now, before applying anything or
+// calling stock save. Never merge two documents. A valid primary wins; a
+// lone .new may stand in only for a missing or provably stale primary.
+Match select_companion(const char* path, Staging& data, Acceptance& accepted, Previous* previous = nullptr) {
+    if (previous && (!companion_path(path, stage_path, ".new") || !companion_path(path, backup_path, ".bak")))
+        return Match::Failed;
+    CompanionDigest current;
+    File* file = file_open(previous ? companion : read_companion_path, "rb");
+    const bool present = file != nullptr;
+    if (previous) previous->replacing = present;
+    if (file) {
+        CompanionDigest bound;
+        const bool valid = read_document(file, data, accepted, bound, previous ? &previous->primary : nullptr);
+        if (!file_close(file) || data.failed) return Match::Failed;
+        if (valid) {
+            if (!measure(path, current)) return Match::Failed;
+            if (current == bound) return Match::Primary;
+        }
+        data.reset();
+        if (!valid) return Match::None;
+    }
+    if (!previous && !companion_path(path, read_companion_path, ".bak")) return Match::Failed;
+    if (exists(previous ? backup_path : read_companion_path)) return Match::Failed;
+    if (!previous && !companion_path(path, read_companion_path, ".new")) return Match::Failed;
+    File* stage = file_open(previous ? stage_path : read_companion_path, "rb");
+    if (!stage) return Match::None;
+    CompanionDigest bound;
+    const bool valid = read_document(stage, data, accepted, bound, previous ? &previous->staged : nullptr);
+    if (!file_close(stage) || !valid || (!present && !measure(path, current)) || !(current == bound))
+        return Match::Failed;
+    return Match::Stage;
 }
 
 // Rewrites every pattern's machine number on the instrument, CV and send tracks
@@ -931,35 +1331,59 @@ void remap(unsigned char* project) {
     }
 }
 
-// Applies the companion; true when its open-xy.locks section is valid and it matches.
-bool apply_companion(void* project, const char* path) {
+// Applies the companion to the inactive project buffer: true when it is valid
+// and still describes the file, once. Any problem leaves the project as saved
+// and keeps nothing from it.
+bool apply_companion(void* project, const char* path, Staging& controls) {
+    Acceptance accepted;
     if (!companion_path(path, read_companion_path)) return false;
-    File* file = file_open(read_companion_path, "rb");
-    if (!file) return false;  // no companion: the numbers are read as saved
-    u32 bytes = 0, crc = 0, measured_bytes, measured_crc;
-    bool machines_apply=false;
-    const bool applies = read_document(file, bytes, crc, machines_apply);
-    file_close(file);
-    // Saved since by stock or another tool, for other firmware, or invalid: as saved.
-    if (!applies || !measure(path, read_chunk, measured_bytes, measured_crc) || measured_bytes != bytes ||
-        measured_crc != crc)
-        return false;
-    if(machines_apply)remap(static_cast<unsigned char*>(project));
-    if(master_applies)master_processor::loaded_state(static_cast<u32>(reinterpret_cast<opxy::platform::Address>(project)),master_state);
-    return locks_ok;
+    const Match match = select_companion(path, controls, accepted);
+    if (match != Match::Primary && match != Match::Stage) return false;
+    if (accepted.machines) remap(static_cast<unsigned char*>(project));
+    if (master_applies)
+        master_processor::loaded_state(static_cast<u32>(reinterpret_cast<opxy::platform::Address>(project)),
+                                       master_state);
+    return true;
 }
+}
+
+// What the companion just applied holds for these callers. The bytes are the
+// ones this hook decoded from the accepted file, never a second read of it.
+const u8* opxy::platform::companion_machine_data(const char* name, u32& size) {
+    size = 0;
+    if (!delivering || !name || !control_current) return nullptr;
+    u32 length = 0;
+    while (length < 0xff && name[length]) ++length;
+    const auto found = delivering->find(reinterpret_cast<const u8*>(name), length, control_from, control_to);
+    if (!found.valid || !found.count) return nullptr;
+    size = found.count;
+    return found.data;
+}
+const u8* opxy::platform::companion_aux_data(u32 track, u32 pattern) {
+    if (!delivering || !control_current || track >= 16 || pattern >= 16) return nullptr;
+    const u8 key[2] = {static_cast<u8>(track), static_cast<u8>(pattern)};
+    const auto found = delivering->find(key, sizeof key, aux_from[track], control_to);
+    return found.valid && found.count == kAuxWords * 4 ? found.data : nullptr;
 }
 
 u32 sdk_project_save(void* project, const char* path) {
+    if (!path || !companion_path(path, companion)) return save(project, path);
+    Staging foreign;
+    Acceptance accepted;
+    Previous previous;
+    const Match match = select_companion(path, foreign, accepted, &previous);
     const u32 saved = save(project, path);
-    u32 bytes, crc;
-    if (saved && path && companion_path(path, companion) && measure(path, chunk, bytes, crc))
-        write_companion(project, bytes, crc);
+    CompanionDigest binding;
+    if (!saved) return saved;
+    if (match == Match::Failed || !measure(path, binding) ||
+        !update_companion(project, binding, foreign, previous, match == Match::Stage))
+        notify(kPartialSave);
     return saved;
 }
 
-// Stock's deserialize, then the companion's numbers and step locks. The project is the inactive buffer,
-// which nothing reads until stock validates it and makes it pending.
+// Stock's deserialize, then the companion's numbers, step locks and controls.
+// The project is the inactive buffer, which nothing reads until stock validates
+// it and makes it pending.
 u32 sdk_project_load(void* project, const char* path) {
     // A project may load before startup has built the machine tables; stock's deserialize
     // already asks for this selection's players, so they are built first.
@@ -968,8 +1392,12 @@ u32 sdk_project_load(void* project, const char* path) {
     sdk_project_locks_begin();
     const u32 loaded = deserialize(project, path);
     if (loaded && project && path) {
-        sdk_project_locks_loaded(project, apply_companion(project, path));
+        Staging controls;
+        const bool accepted = apply_companion(project, path, controls);
+        sdk_project_locks_loaded(project, accepted && locks_ok);
+        delivering = accepted ? &controls : nullptr;
         sdk_project_loaded(path);
+        delivering = nullptr;
     }
     return loaded;
 }

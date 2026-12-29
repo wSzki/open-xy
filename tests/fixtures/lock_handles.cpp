@@ -14,6 +14,7 @@
 #include <project_companion.cpp>
 #include "project_master.hpp"
 #include "lock_handles.hpp"
+#include "project_stock.hpp"
 
 extern "C" opxy::u32 sdk_project_kept(void*) { return 0; }
 extern "C" void sdk_project_loaded(const char*) {}
@@ -152,11 +153,7 @@ void restore_step(u32 track, u32 step) {   // 8d5adde4
     union_of(p);
 }
 
-// Stock's file calls on host stdio; save writes the project's bytes, deserialize reads them.
-void* open_file(const char* path, const char* mode) { return std::fopen(path, mode); }
-u32 read_file(void* data, u32 size, u32 n, void* file) { return static_cast<u32>(std::fread(data, size, n, static_cast<std::FILE*>(file))); }
-u32 write_file(const void* data, u32 size, u32 n, void* file) { return static_cast<u32>(std::fwrite(data, size, n, static_cast<std::FILE*>(file))); }
-int close_file(void* file) { return std::fclose(static_cast<std::FILE*>(file)); }
+// Stock save and deserialize use a disk image of the project.
 u32 save_project(void* p, const char* path) {
     // The file stands for the project: a digest of its pattern words, and the image kept.
     disk.assign(project(reinterpret_cast<Address>(p)), project(reinterpret_cast<Address>(p)) + kProjectBytes);
@@ -174,6 +171,7 @@ u32 deserialize_project(void* p, const char*) {
 }
 
 Address opxy::platform::host_stock_address(Address address) {
+    if (Address target = project_stock::address(address)) return target;
     switch (address) {
     case 0x840a0524: return reinterpret_cast<Address>(&active);
     case 0x8d586f40: return reinterpret_cast<Address>(&lock_writer);
@@ -185,10 +183,6 @@ Address opxy::platform::host_stock_address(Address address) {
     case 0x8d54b438: return reinterpret_cast<Address>(&redraw_owner);
     case 0x8d54b3b6: return reinterpret_cast<Address>(&redraw);
     case 0x8d5936c0: return reinterpret_cast<Address>(&lock_pass);
-    case 0x8fed0348: return reinterpret_cast<Address>(&open_file);
-    case 0x8fed05bc: return reinterpret_cast<Address>(&read_file);
-    case 0x8fed0780: return reinterpret_cast<Address>(&write_file);
-    case 0x8fed00ae: return reinterpret_cast<Address>(&close_file);
     case 0x8d599074: return reinterpret_cast<Address>(&save_project);
     case 0x8d599b10: return reinterpret_cast<Address>(&deserialize_project);
     }

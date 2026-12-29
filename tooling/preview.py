@@ -10,15 +10,15 @@ from xml.etree.ElementTree import ParseError
 
 from . import audio_telemetry
 from .formats import require, sha
-from .definitions import EXTENDED_KEYS, ROOT, extended_display, synth_shift
+from .definitions import EXTENDED_KEYS, ROOT, auto_portamento_slot, extended_display, synth_shift
 from .machines import machine_at
 from .pipeline import NO_WINDOW, add_overwrite_argument, fresh_output
 
 
 VOICE_EXPORTS = ('opxy_preview_abi', 'opxy_state_bytes', 'opxy_state_alignment', 'opxy_parameter_count',
                  'opxy_block_frames', 'opxy_output_channels', 'opxy_sample_rate', 'opxy_output_peak_q31', 'opxy_voice_capacity',
-                 'opxy_voice_state', 'opxy_initialize', 'opxy_start', 'opxy_release', 'opxy_destroy', 'opxy_render', 'opxy_preview_model',
-                 '__heap_base')
+                 'opxy_voice_state', 'opxy_initialize', 'opxy_note', 'opxy_start', 'opxy_release', 'opxy_destroy',
+                 'opxy_render', 'opxy_preview_model', '__heap_base')
 DISPLAY_EXPORTS = tuple('opxy_display_' + name for name in ('abi', 'state_bytes', 'input_bytes', 'frame_bytes', 'state',
                                                             'input', 'frame', 'reset', 'render', 'valid', 'sample'))
 # An extended display's: what its input appends, and the browser's control gestures.
@@ -38,7 +38,7 @@ MANIFEST_LIMIT = 65536
 SDK_SOURCES = ('tooling/preview.py', 'tools/check_player_preview.mjs', 'tooling/machines.py', 'tooling/adapters.py', 'tooling/definitions.py',
                'tooling/contributors.py', 'tooling/graphics.py', 'tools/check_preview_contract.mjs', 'sdk/host/voice_preview.cpp.in',
                'sdk/host/display_preview.cpp', 'sdk/host/display_preview_extended.cpp', 'tooling/audio_telemetry.py',
-               'sdk/platform/blackfin/memory.cpp')
+               'sdk/platform/opxy-1.2.1/voice_zero.hpp', 'sdk/platform/blackfin/memory.cpp')
 SDK_FOLDERS = ('sdk/include', 'sdk/browser', 'sdk/platform/blackfin/freestanding')
 FLAGS = ['--target=wasm32', '-std=c++11', '-O2', '-ffreestanding', '-fno-exceptions', '-fno-rtti',
          '-fno-threadsafe-statics', '-fno-use-cxa-atexit', '-fno-c++-static-destructors', '-nostdlib',
@@ -63,7 +63,12 @@ def compile_preview(compiler, definition, out, root, sources=(), includes=(), *,
     memory = MEMORY
     # A synth with a Shift row (SDK 1.13) also exports the row its display reads.
     exports = VOICE_EXPORTS + DISPLAY_EXPORTS + (('opxy_display_shift',) if kind == 'synth' and synth_shift(definition) else ())
-    exports += DRUM_EXPORTS if kind == 'drum' else ()
+    if auto_portamento_slot(definition):
+        exports += ('opxy_auto_portamento_slot',)
+    if 'notePriority' in definition['resources']:
+        exports += ('opxy_note_priority',)
+    if kind == 'drum':
+        exports = tuple(name for name in exports if name != 'opxy_note') + DRUM_EXPORTS
     exports += EXTENDED_EXPORTS if extended else ()
     if kind == 'synth' and audio_telemetry.words(definition):
         exports += AUDIO_EXPORTS + TRANSPORT_EXPORTS

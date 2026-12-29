@@ -347,7 +347,7 @@ def generate_drumline_page(extension):
     own object (one drumline_page extension per build)."""
     rows = extension.drumline_page
     quote = lambda text: '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
-    lines = ['#include "' + (ROOT / 'sdk/platform/opxy-1.2.1/drumline_page.hpp').as_posix() + '"', 'namespace {']
+    lines = ['#include "drumline_page.hpp"', 'namespace {']
     for i, r in enumerate(rows):
         lines.append('const char* const sdk_drumline_choices_%d[] = {%s};' % (i, ', '.join(quote(c) for c in r['choices'])))
     lines.append('const opxy::platform::DrumlinePageParameter sdk_drumline_parameters[] = {' + ', '.join(
@@ -451,9 +451,8 @@ def generate_collection(folder, extensions):
 def generate_extension(folder, extension):
     """Stable C accessor; an omitted browser object resolves it to kit_absent."""
     target = folder / ('extension_' + extension.id + '.cpp')
-    source = (extension.root / 'extension.cpp').as_posix()
     symbol = 'sdk_extension_' + extension.id + '_hooks'
-    target.write_text('#include "' + source + '"\n'
+    target.write_text('#include "extension.cpp"\n'
                       'extern "C" const opxy::extensions::Hooks* ' + symbol + '() __asm__("' + symbol + '");\n'
                       'extern "C" const opxy::extensions::Hooks* ' + symbol + '() {\n'
                       '    return &opxy::extensions::' + extension.id + '::hooks;\n}\n', encoding='utf-8')
@@ -466,7 +465,7 @@ def generate_extension(folder, extension):
                       'extern "C" const opxy::master::Processor* ' + symbol + '() { return '
                       '&opxy::extensions::' + extension.id + ('::filter' if legacy else '::processor') + '; }\n')
             source, _ = generate_processor_panel(folder / ('panel_' + extension.id), extension)
-            out.write('#include "' + source.as_posix() + '"\n')
+            out.write('#include "' + source.relative_to(folder).as_posix() + '"\n')
     if extension.drumline_page is not None:
         with target.open('a', encoding='utf-8') as out:
             out.write(generate_drumline_page(extension))
@@ -580,7 +579,7 @@ def generate_processor_panel(folder, extension):
     source+='static const char* const master_display_ids[] = {'+','.join('"'+i+'"' for i in ids)+'};\n'
     source+='static const char* const master_header_ids[] = {'+','.join('"'+i+'"' for i in header_ids(e.id))+'};\n'
     source+='#define OPXY_MASTER_ASSET "'+Path(e.master_processor['artwork']).name+'"\n'
-    source+='#include "'+(ROOT/'sdk/platform/opxy-1.2.1/master_processor_panel.hpp').as_posix()+'"\n'
+    source+='#include "master_processor_panel.hpp"\n'
     symbol='sdk_extension_'+e.id+'_panel'
     source+='extern "C" const opxy::platform::master_processor::Display* '+symbol+'() __asm__("'+symbol+'");\n'
     source+='extern "C" const opxy::platform::master_processor::Display* '+symbol+'() {\n'

@@ -4,6 +4,7 @@ no machines of its own; these are small, valid folders, not copies of published 
 - probesynth: a synth with a drawing display (two paths) and its panel.svg.fragment.
 - probesources: a synth with an extra translation unit and include folder, and a
   display without paths.
+- probevelocity: a synth whose optional note callback sets its raw output level.
 - probefx: an effect with a Dry control (dryParameter) and controls of each mapping.
 - probesample: a drum-page (page 7) sample engine declaring every optional service.
 - probekit16, probekit21: probesynth as a two-model drawn drum kit, alike but for the digits

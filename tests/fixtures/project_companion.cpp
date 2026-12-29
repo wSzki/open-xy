@@ -1,6 +1,5 @@
-// Host boundary double for the real project companion writer: stock's newlib file
-// calls are host stdio, stock's save writes known bytes or fails, and a track
-// control machine keeps a few bytes.
+// Host boundary for both real project hooks, including track control's load path.
+// The stock save writes known bytes; the stock deserialize selects a test pattern.
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -12,30 +11,26 @@ void opxy::platform::control_loaded(const opxy::platform::ControlMachine&) {}
 
 extern "C" opxy::u32 sdk_project_kept(void* file) { return sdk_control_kept_write(file); }
 extern "C" void sdk_project_loaded(const char* path) { sdk_control_kept_load(path); }
-// What startup.cpp gives a build without the step-lock handles.
+// Record the lock service's input, without taking any action on an unaccepted pool.
+static bool accepted_locks;
+static std::string staged_locks;
 extern "C" opxy::u32 sdk_project_locks_size(void*, opxy::u32) { return 0; }
 extern "C" void sdk_project_locks_write(void*) {}
-extern "C" void sdk_project_locks_begin() {}
-extern "C" void sdk_project_locks_byte(opxy::u32) {}
-extern "C" void sdk_project_locks_loaded(void*, opxy::u32) {}
+extern "C" void sdk_project_locks_begin() { staged_locks.clear(); }
+extern "C" void sdk_project_locks_byte(opxy::u32 b) { staged_locks += static_cast<char>(b); }
+extern "C" void sdk_project_locks_loaded(void*, opxy::u32 valid) { accepted_locks = valid; }
 
 using opxy::platform::Address;
+#include "project_stock.hpp"
 
 namespace {
 const char* saving;
 unsigned save_result;
-void* open_file(const char* path, const char* mode) { return std::fopen(path, mode); }
-opxy::u32 read_file(void* data, opxy::u32 size, opxy::u32 count, void* file) {
-    return static_cast<opxy::u32>(std::fread(data, size, count, static_cast<std::FILE*>(file)));
-}
-opxy::u32 write_file(const void* data, opxy::u32 size, opxy::u32 count, void* file) {
-    return static_cast<opxy::u32>(std::fwrite(data, size, count, static_cast<std::FILE*>(file)));
-}
-int close_file(void* file) { return std::fclose(static_cast<std::FILE*>(file)); }
 opxy::u32 stock_save(void*, const char* path) {
     if (!save_result) return 0;
     std::FILE* file = std::fopen(path, "wb");
-    for (unsigned i = 0; i < 5000; ++i) std::fputc(static_cast<int>(i * 7 % 256), file);
+    const unsigned offset = std::getenv("OPXY_TEST_CHANGED_PROJECT") ? 1 : 0;
+    for (unsigned i = 0; i < 5000; ++i) std::fputc(static_cast<int>((i * 7 + offset) % 256), file);
     std::fclose(file);
     return save_result;
 }
@@ -94,7 +89,12 @@ void aux_forget() { restored_count = 0; }
 }
 
 namespace {
-opxy::u32 stock_read(void*, const char*) { return save_result; }
+opxy::u32 stock_read(void* project, const char*) {
+    auto* track = static_cast<unsigned char*>(project) + 0xd7c;
+    *reinterpret_cast<opxy::u32*>(track + 0x53f40) = 1;
+    *reinterpret_cast<opxy::u32*>(track + 0x18) = 45;
+    return save_result;
+}
 // Stock's two project clears, and its loading flag, which makes them do nothing.
 opxy::u32 loading, clears;
 opxy::u32 stock_clear(opxy::u32, opxy::u32, opxy::u32) { if (!loading) ++clears; return 0; }
@@ -110,11 +110,8 @@ static const opxy::platform::CompanionMachine sdk_companion_machines_rows[] = {
 const opxy::platform::CompanionMachine* sdk_companion_machines = sdk_companion_machines_rows;
 
 Address opxy::platform::host_stock_address(Address address) {
+    if (Address target = project_stock::address(address)) return target;
     switch (address) {
-    case 0x8fed0348: return reinterpret_cast<Address>(&open_file);
-    case 0x8fed05bc: return reinterpret_cast<Address>(&read_file);
-    case 0x8fed0780: return reinterpret_cast<Address>(&write_file);
-    case 0x8fed00ae: return reinterpret_cast<Address>(&close_file);
     case 0x8d599074: return reinterpret_cast<Address>(&stock_save);
     case 0x8d599b10: return reinterpret_cast<Address>(&stock_read);
     case 0x8d588114: return reinterpret_cast<Address>(&stock_clear);
@@ -146,10 +143,12 @@ int main(int argc, char** argv) {
     if (argc == 3 || master) return sdk_project_save(nullptr, saving) == save_result ? 0 : 1;
     const std::string mode = argv[3];
     loading = mode == "busy";
-    if (mode == "read") {
-        // The companion's load hook (project_load.cpp tests it) gives track control
-        // the path after a load that succeeds, and nothing after one that fails.
-        if (save_result) sdk_control_kept_load(saving);
+    if (mode == "read" || mode == "inspect") {
+        static opxy::u32 project[0x54076c / 4];
+        if (sdk_project_load(project, saving) != save_result) return 1;
+        if (mode == "inspect")
+            std::printf("engine %u locks %s\n", project[(0xd7c + 0x18) / 4],
+                        accepted_locks ? staged_locks.c_str() : "-");
     } else if (mode == "clear" || mode == "busy") {
         sdk_project_clear(0, 0, 0);
         if (clears != (loading ? 0u : 1u)) return 1;

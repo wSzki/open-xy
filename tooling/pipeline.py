@@ -11,6 +11,7 @@ import sys
 import sysconfig
 import xml.etree.ElementTree as ET
 
+from . import runtime
 from .formats import elf32, header, ldr, mapped_offset, require, sha
 
 # Child processes never open a console window on Windows.
@@ -106,8 +107,13 @@ def document(path):
     return json.loads(read(path))
 
 
+def json_bytes(value):
+    """The bytes written to a package, including on Windows."""
+    return (json.dumps(value, indent=2) + '\n').encode('utf-8')
+
+
 def save_json(path, value):
-    path.write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
+    path.write_bytes(json_bytes(value))
 
 
 def child(root, relative):
@@ -181,6 +187,19 @@ def host_pins(kind):
     return host[kind], host['executable_suffix']
 
 
+def supplemental_runtime_pin():
+    """Only the target archive is shared. Never import another host's executable pins."""
+    require(host_platform() == 'darwin-arm64', '--target-runtime is only supported on darwin-arm64')
+    return toolchains()['hosts']['windows-x86_64']['compiler'][runtime.ARCHIVE]
+
+
+def read_runtime(path, expected):
+    """Authenticate the exact bytes that will be installed or parsed."""
+    data = read(path)
+    require(sha(data) == expected, f'Compiler file hash mismatch: {runtime.ARCHIVE}')
+    return data
+
+
 def resolve_toolchain(toolchain=None, compiler=None):
     """--toolchain and --compiler, defaulting to the fetched toolchain folder."""
     home = ROOT / TOOLCHAIN_HOME
@@ -188,6 +207,19 @@ def resolve_toolchain(toolchain=None, compiler=None):
         require(home.is_dir(), 'No --toolchain/--compiler given and nothing in local/toolchain; '
                 'run: python sdk.py toolchain fetch')
     return Path(toolchain or home / 'bin'), Path(compiler or home)
+
+
+def native_inputs(toolchain, compiler, stock_os=None, stock_content=None):
+    """Protect the selected trees and the files that can resolve outside them."""
+    paths = [toolchain, compiler]
+    pins, suffix = host_pins('tools')
+    paths.extend(Path(toolchain) / ('bfin-elf-' + name + suffix) for name in pins)
+    paths.extend(Path(compiler) / relative for relative in host_pins('compiler')[0])
+    if host_platform() == 'darwin-arm64':
+        paths.append(Path(compiler) / runtime.ARCHIVE)
+    if stock_os is not None:
+        paths.extend((stock_os, stock_content, Path(stock_content) / 'op1_factory.json'))
+    return paths
 
 
 def tool_paths(directory):
@@ -201,8 +233,8 @@ def tool_paths(directory):
     return result
 
 
-def execute(args):
-    return subprocess.check_output([str(a) for a in args], stderr=subprocess.STDOUT, text=True, timeout=120,
+def execute(args, *, cwd=None):
+    return subprocess.check_output([str(a) for a in args], cwd=cwd, stderr=subprocess.STDOUT, text=True, timeout=120,
                                    **hidden_process())
 
 
@@ -215,24 +247,53 @@ def add_overwrite_argument(parser):
                         help='first delete --out with everything in it if it already exists')
 
 
-def wipe_output(path, keep):
-    """Delete an existing output folder, refusing any that holds the checkout, the working folder, home or an input."""
-    require(path.is_dir(), f'Output exists and is not a folder: {path}')
-    protected = [Path.cwd().resolve(), Path.home().resolve(), ROOT, *(Path(os.path.abspath(k)).resolve() for k in keep)]
-    require(not any(p.is_relative_to(path) for p in protected),
-            f'Refusing to overwrite a folder holding the working folder, the checkout, your home or an input: {path}')
-    require(not path.is_relative_to(ROOT) or path.is_relative_to(ROOT / 'local'),
-            'Inside the checkout, only local/ can be overwritten')
-    shutil.rmtree(path)
+def _contains(folder, path):
+    """Also compare existing ancestors by identity: resolve() preserves case on macOS."""
+    if path.is_relative_to(folder):
+        return True
+    try:
+        identity = folder.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    for ancestor in (path, *path.parents):
+        try:
+            if os.path.samestat(identity, ancestor.stat()):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return False
+
+
+def check_output(path, keep):
+    """Neither the supplied names nor their targets may overlap in either direction."""
+    given = Path(path).absolute()
+    # Never wipe abspath(path) and then build in resolve(path): link/.. can
+    # name different directories under the two interpretations.
+    output = given.resolve()
+    if '..' in given.parts:
+        given = Path(os.path.abspath(given))
+        require(given.resolve() == output, f'Ambiguous output through a link and "..": {path}')
+    destinations = {given, output}
+    for item in dict.fromkeys(keep):
+        source = Path(item).absolute()
+        sources = {source, source.resolve()}
+        require(not any(_contains(a, b) or _contains(b, a) for a in destinations for b in sources),
+                f'Output overlaps an input: {path} and {item}')
+    require(not given.is_symlink() and not (os.name == 'nt' and given.exists() and given.lstat().st_reparse_tag),
+            f'Refusing to use a link as output: {given}')
+    return output
 
 
 def fresh_output(path, overwrite=False, keep=()):
-    """A new empty folder; with `overwrite`, an existing one is deleted first. `keep` lists inputs it must not hold."""
-    given = Path(os.path.abspath(path))
-    if overwrite and given.exists():
-        require(not given.is_symlink(), f'Refusing to overwrite a link: {given}')
-        wipe_output(given.resolve(), keep)
-    path = Path(path).resolve()
+    """Create one checked destination, disjoint from all inputs, even for a fresh build."""
+    path = check_output(path, keep)
+    if overwrite and path.exists():
+        require(path.is_dir(), f'Output exists and is not a folder: {path}')
+        require(not any(_contains(path, p) for p in (Path.cwd(), Path.home().resolve(), ROOT)),
+                f'Refusing to overwrite a folder holding the working folder, the checkout or your home: {path}')
+        require(not _contains(ROOT, path) or path.is_relative_to(ROOT / 'local'),
+                'Inside the checkout, only local/ can be overwritten')
+        shutil.rmtree(path)
     require(not path.exists(), f'Output already exists; choose a new directory or pass --overwrite: {path}')
     path.mkdir(parents=True)
     return path

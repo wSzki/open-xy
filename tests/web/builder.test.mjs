@@ -70,6 +70,33 @@ test('public UI build works without a collection; release build requires one', a
   } finally { await rm(directory,{recursive:true,force:true}); }
 });
 
+test('UI builds never empty a user-selected output, including aliases and overrides', async () => {
+  const directory = await mkdtemp(join(tmpdir(),'open-xy-ui-'));
+  const stale = join(directory,'stale');
+  const alias = join(directory,'alias');
+  const site = (options = {}) => build({configFile,mode:'test',logLevel:'silent',build:options});
+  try {
+    await mkdir(stale);
+    await writeFile(join(stale,'keep'),'original');
+    await symlink(stale,alias,'junction');
+    process.env.OPEN_XY_OUT_DIR = stale;
+    await assert.rejects(site(),/fresh, empty output/);
+    process.env.OPEN_XY_OUT_DIR = join(directory,'fresh');
+    await assert.rejects(site({outDir:alias}),/fresh, empty output/);
+    await assert.rejects(site({outDir:stale,emptyOutDir:true}),/must not empty/);
+    await assert.rejects(site({rolldownOptions:{output:[{dir:stale}]}}),/outDir/);
+    await assert.rejects(site({outDir:fileURLToPath(new URL('../../local/ui-build',import.meta.url))}),
+      /outside every Git checkout/);
+    assert.equal(await readFile(join(stale,'keep'),'utf8'),'original');
+    await assert.rejects(readFile(join(stale,'index.html')),/ENOENT/);
+    await site();
+    assert.match(await readFile(join(directory,'fresh','index.html'),'utf8'),/assets\//);
+  } finally {
+    process.env.OPEN_XY_OUT_DIR = '';
+    await rm(directory,{recursive:true,force:true});
+  }
+});
+
 test('collection builds require fresh external output, including config overrides', async () => {
   const directory = await mkdtemp(join(tmpdir(),'open-xy-release-'));
   const profileSource = await readFile(new URL('../../profiles/opxy-1.2.1.json',import.meta.url));

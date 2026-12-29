@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 import re
 
-from .definitions import (AUDIO_SDK, AUDIO_SDK_KEYS, DEVICE_IDENTITY_SDK, DRUM_KIT_CONTROLS, EXTENDED_SCREENS_SDK, EXTENDED_SDK, KIT_CONTROLS_SDK, SDK_1_25, extended_display, ROOT, SDK_1_2_TEXTS, SDK_1_6_TEXTS, SDK_1_7_NODES, STOCK_VOICES, TRACK_INSTRUMENT_SDK, paged,
+from .definitions import (AUDIO_SDK, AUDIO_SDK_KEYS, AUTO_PORTAMENTO_SDK, DEVICE_IDENTITY_SDK, DRUM_KIT_CONTROLS, EXTENDED_SCREENS_SDK, EXTENDED_SDK, KIT_CONTROLS_SDK, SDK_1_25, extended_display, ROOT, SDK_1_2_TEXTS, SDK_1_6_TEXTS, SDK_1_7_NODES, STOCK_VOICES, TRACK_INSTRUMENT_SDK, paged,
                           shift_parameters, stock_name, synth_shift, validate_definition)
 from .contributors import validate_native_assembly
 from .formats import require
@@ -104,7 +104,11 @@ PLAYER_DRAWING_SDK = (1, 26)
 # opxy/device_identity.hpp; DEVICE_IDENTITY_SDK in definitions.py).
 # 1.31 makes a note player's track instrument opt-in: Controls.instrument exists only for a
 # player declaring resources.trackInstrument (TRACK_INSTRUMENT_SDK in definitions.py).
-SDK_VERSION = (1, 31)
+# 1.32 adds a synth's optional note(Voice&, Shared&, opxy::u32) velocity hook
+# (opxy/voice_note.hpp); dispatch depends on the callback, not the declared SDK.
+# 1.33 lets a synth assign a normal parameter to automatic legato portamento
+# (resources.autoPortamento, AUTO_PORTAMENTO_SDK in definitions.py).
+SDK_VERSION = (1, 33)
 # The stock samplers a sample engine forks (machine.json `base`), by their stock pages:
 # the keyboard sampler's and the drum sampler's, the profile's sample_pages.
 SAMPLE_BASES = {'sampler': 2, 'drumSampler': 7}
@@ -634,6 +638,8 @@ def machine_at(root, identity=None):
     # The declaration itself, even as 0, needs 1.31.
     if 'trackInstrument' in definition['resources']:
         require_sdk(version, TRACK_INSTRUMENT_SDK, "A note player's track instrument (trackInstrument)")
+    if 'autoPortamento' in definition['resources']:
+        require_sdk(version, AUTO_PORTAMENTO_SDK, "A synth's automatic legato portamento (autoPortamento)")
     # Only a set flag needs 1.12: an explicit 0 is the mono, callback-free default.
     if kind == 'synth' and any(definition['resources'].get(k) for k in ('stereoOutput', 'releaseCallback')):
         require_sdk(version, (1, 12), 'Stereo synth output and voice release callbacks (stereoOutput, releaseCallback)')
@@ -1010,6 +1016,12 @@ def number_layout(rules, fixed, layout, machines):
     return numbers
 
 
+def assigned_layout(machines, layout, fixed):
+    """Run the allocator from the original requests, including reservations for absent machines."""
+    return number_layout(config()['identities'], [(name, None, identity) for name, identity in fixed.items()],
+                         layout, [(m.id, m.kind, m.requested or m.identity) for m in machines])
+
+
 def assign_numbers(machines, layout=None, fixed=None):
     """The machines with their numbers in this layout, and the layout after. `fixed` maps
     IDs to fixed numbers, by default FIXED_NUMBERS; a machine with fixed numbers asks for them."""
@@ -1017,17 +1029,18 @@ def assign_numbers(machines, layout=None, fixed=None):
     for m in machines:
         require(m.id not in fixed or fits(m.identity, fixed[m.id]),
                 f'{m.id} has fixed numbers; its machine.json asks for others')
-    numbers = number_layout(config()['identities'], [(name, None, identity) for name, identity in fixed.items()],
-                            layout, [(m.id, m.kind, m.identity) for m in machines])
+    numbers = assigned_layout(machines, layout, fixed)
     assigned = [m if numbers[m.id] == m.identity else replace(m, identity=numbers[m.id], requested=m.identity)
                 for m in machines]
     return assigned, numbers
 
 
-def read_collection(path=None, extra=(), extensions=()):
+def read_collection(path=None, extra=(), extensions=(), *, keep=None):
     """A collection file's entries, resolved: each machine's absolute folder
     ({"path": ...}) and each extension's ({"extension": ...}), relative to the
-    file. Machine folders in `extra` and extension folders in `extensions` follow."""
+    file. Machine folders in `extra` and extension folders in `extensions` follow.
+    Record the original spellings in `keep` so overwriting output cannot remove
+    a link used by the collection, even when its target is somewhere else."""
     entries = []
     if path is not None:
         path = Path(path)
@@ -1039,7 +1052,10 @@ def read_collection(path=None, extra=(), extensions=()):
             for entry in value.get(kind, []):
                 require(isinstance(entry, dict) and set(entry) == {'path'} and isinstance(entry['path'], str),
                         'Collection entries are {"path": ...}, the SDK\'s own extensions (extensions/cpu) included')
-                entries.append({key: str((path.parent / entry['path']).resolve())})
+                folder = path.parent / entry['path']
+                if keep is not None:
+                    keep.append(folder)
+                entries.append({key: str(folder.resolve())})
     return (entries + [{'path': str(Path(folder).resolve())} for folder in extra] +
             [{'extension': str(Path(folder).resolve())} for folder in extensions])
 

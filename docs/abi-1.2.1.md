@@ -512,6 +512,29 @@ track to 8 notes; at the limit it takes the quietest
 voice on the track, fades it over one block and restarts the same index
 (`8d51ca94`, `8d51ad04`).
 
+The synth start at vtable `+0x10` receives `(self, u32 pitch, u32 velocity)`.
+Both arguments are zero-extended byte values, not stock record addresses:
+
+| Address | Bytes | Instruction |
+| --- | --- | --- |
+| `8d51b182` | `21 e5 25 00` | `P1 = [P4 + 0x94]` (engine object) |
+| `8d51b188` | `a1 e4 50 00` | `R1 = B[P4 + 0x50] (Z)` (pitch) |
+| `8d51b18c` | `a2 e4 54 00` | `R2 = B[P4 + 0x54] (Z)` (velocity) |
+| `8d51b190` | `48 91` | `P0 = [P1]` (method table) |
+| `8d51b192` | `41 30` | `R0 = P1` (self) |
+| `8d51b1a4` | `00 ad` | `P0 = [P0 + 0x10]` |
+| `8d51b1ae` | `60 00` | `CALL (P0)` |
+
+Stock stores pending velocity at manager `+0x64` (`8d51add2`). The call at
+`8d51ae14` copies 13 bytes from `+0x64..+0x70` to `+0x54..+0x60`. The SDK
+captures the resulting velocity in the 12-byte handle before any wait for a
+voice. It does not patch stock instructions or use the AUTO admission hook
+as evidence of a strike. Only an actual start calls the engine's optional
+[`note`](api.md#lifecycle). The linked `<prefix>_voice_velocity` byte records
+whether the compiler selected the callback (1) or the fallback (0).
+[`test_voice_velocity.py`](../tests/test_voice_velocity.py) checks these
+windows against the pinned LDR, including the intervening BF+ immediates.
+
 Stock has 27 voice slots, so the adapter keeps at most 27 voices, plus one
 spare: `min(voiceCapacity, 27) + 1`. They go to handles as their notes start: a
 free voice, else one whose index has missed two blocks of renders (blocks are
@@ -2151,13 +2174,20 @@ a live handle, is renumbered with it when another project is opened. That word
 handle the saved project's client patterns (each pattern below its count, all
 128 steps), the pattern and step clipboards and the snapshot hold, and frees the
 rest of the pool. The companion then gets `open-xy.locks`
-([format](projects.md#open-xylocks)). Its size comes first: the writer gives it
-up to 64 KiB less 2 KiB and 128 bytes for each machine listed, and
-`open-xy.control`, written before it, takes what is left
-(`sdk_companion_reserved`), so the locks take room before track control's state.
-Blocks that do not fit, in handle order, are left out; a save of a buffer other
-than the active one writes no section. A build without a `padMix` kit, a
-Shift-row synth or a `drumline_page` extension writes no section: a project saved there keeps its steps' handles but loses their values.
+([format](projects.md#open-xylocks)). `locks_budget()` allows up to 64 KiB
+less 2 KiB and 128 bytes per machine in the companion table. The writer
+considers whole blocks in handle order and omits those that do not fit.
+It does not reserve space for track controls. The 64 KiB limit applies to
+the **whole** document, including foreign sections and `open-xy.control`.
+If the combined document exceeds that limit, staging fails before publication.
+The prior companion stays in place and the device reports that the project
+was saved but the companion was not. Replacement also keeps a verified backup
+until the new companion or the restored original verifies.
+
+A save of a buffer other than the active one writes no locks section.
+A build without a `padMix` kit, a Shift-row synth or a `drumline_page`
+extension writes no locks section: a project saved there keeps its steps'
+handles but loses their values.
 
 **Loading.** The section's pool decodes into the staged pool while the
 companion streams. When the companion is valid, matches the project and holds a
@@ -2511,9 +2541,12 @@ reach the audio side before the note-on. The next step note's copy of the
 stored words (`8d5accf8`) restores the track's own row. Stored word 37 holds
 the row, not 0 as on a kit, which the hook's gate test (`now == stored`) needs
 only to differ from `handle << 16`, and does: a stored row has bit 30 set, a
-handle (at most 2,457) never. The audio adapter reads a word without the mark
-that isn't 0 as that handle, between the two writes, and keeps playing the row
-it last read until the step's row arrives. With slide on, the hook rewrites
+handle (at most 2,457) never. If the audio adapter sees a nonzero, unmarked
+word between the two writes, it keeps that half of the last row for the
+same voice or track stage. Zero restores the defaults for that half. A
+voice changing owner or a track stage resetting discards both halves.
+The host test injects the intermediate handle; it does not establish that
+the audio side observes it on hardware. With slide on, the hook rewrites
 both words at every step note, so the row's locks don't slide; whether stock
 also moves word 37 between step notes while sliding toward a step with a handle
 has not been traced, and such a word would play wrong values for entries 4..7

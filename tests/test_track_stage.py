@@ -385,8 +385,92 @@ def probe_reference(width, cross, gain, blocks, silent_from):
     return out
 
 
+# Synthetic transient handles between stock's lock write and the replacement
+# row. Echo the first entry of each word through voice and stage audio.
+SHIFT_ENGINE = '''#include "core.h"
+namespace probeshift {
+struct TrackState { opxy::u32 unused; };
+void initialize(Voice&, Shared&, opxy::u32) {}
+void start(Voice&, Shared&, opxy::u32) {}
+void destroy(Voice&, Shared&, opxy::u32) {}
+void render(Voice&, Shared&, opxy::u32, opxy::Output out, opxy::Parameters p, opxy::Pitch) {
+    for (unsigned i = 0; i < 64; ++i) out[i] = p[i % 2 ? 12 : 8];
+}
+void track_reset(TrackState&, Shared&, opxy::u32) {}
+void track_process(TrackState&, Shared&, opxy::u32, opxy::i32* sum, opxy::Parameters p, opxy::u32) {
+    for (unsigned i = 0; i < 128; ++i) sum[i] = p[i % 2 ? 12 : 8];
+}
+}
+'''
+SHIFT_DRIVER = '#include "voice.cpp"\n' + BENCHMARK_STUBS + '''
+opxy::u32 sdk_voice_ticks() { return 0; }
+using namespace opxy;
+const i32 mark = 0x40000000, transient = 77 << 16;
+const char probeshift_engine_id[] = "probe";
+const char* volatile sdk_benchmark_engine = probeshift_engine_id;
+static const i32 sweep_words[58] = {};
+const i32* volatile sdk_benchmark_parameters = sweep_words;
+bool row(void* h, u32 track, i32 lo, i32 hi, i32 expected_lo, i32 expected_hi) {
+    i32 words[58] = {}, out[128] = {};
+    words[36] = lo;
+    words[37] = hi;
+    if (h) probeshift_render(h, out, words);
+    else probeshift_track_process(track, out, words, 1);
+    return out[0] == expected_lo && out[1] == expected_hi;
+}
+int main() {
+    const i32 full = 0x7fffffff, half = 0x40000000;
+    void* a = probeshift_factory(0);
+    void* b = probeshift_factory(1);
+    probeshift_start(a, 60, 100);
+    probeshift_start(b, 61, 100);
+    probeshift_track_reset(0);
+    probeshift_track_reset(1);
+    for (int stage = 0; stage <= 1; ++stage) {
+        void* current = stage ? nullptr : a;
+        void* neighbor = stage ? nullptr : b;
+        if (!row(current, 0, mark|100, mark|50, full, half)) return 1;
+        if (!row(neighbor, 1, mark|50, mark|100, half, full)) return 2;
+        // Stock renders both voices each block. A note missing more than
+        // two counted blocks would rightly lose its slot to the sweep.
+        auto block = [&](i32 lo, i32 hi, i32 expected_lo, i32 expected_hi) {
+            return row(current, 0, lo, hi, expected_lo, expected_hi) &&
+                   row(neighbor, 1, transient, transient, half, full);
+        };
+        if (!stage) probeshift_start(a, 60, 40);  // same owner
+        if (!block(mark|100, transient, full, half)) return 3;
+        if (!block(mark|100, 0, full, 0)) return 4;
+        if (!block(transient, transient, full, 0)) return 5;
+        if (!block(0, mark|50, 0, half)) return 6;
+        if (!block(transient, transient, 0, half)) return 7;
+        if (!block(mark|100, mark|50, full, half)) return 8;
+        if (stage) probeshift_track_reset(0);
+        else {
+            probeshift_destroy(a);
+            current = probeshift_factory(2);
+            probeshift_start(current, 62, 40);
+        }
+        if (!block(transient, transient, 0, 0)) return 9;
+    }
+}
+'''
+
+
 @unittest.skipUnless(HOST_CXX, 'No working host C++ compiler (set OPXY_TEST_HOST_CXX)')
 class Host(unittest.TestCase):
+    def test_shift_defaults_and_owner_changes_expire_only_their_own_locks(self):
+        m = synth({}, prefix='probeshift')
+        m.definition = copy.deepcopy(fixture('probeshift').definition)
+        m.definition['resources'].update(voiceCapacity=1, trackStage=dict(stateBytes=4, stateAlignment=4, tailFrames=0))
+        for sweep in (False, True):
+            with self.subTest(sweep=sweep), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                generate_voice(folder, m, sweep=sweep)
+                shutil.copy(FOLDER / 'probeshift/core.h', folder / 'core.h')
+                (folder / 'engine.cpp').write_text(SHIFT_ENGINE, encoding='utf-8')
+                (folder / 'test.cpp').write_text(SHIFT_DRIVER, encoding='utf-8')
+                host_run(self, folder, [folder / 'test.cpp'], [folder])
+
     def test_the_runtime_resets_processes_sleeps_and_wakes(self):
         with tempfile.TemporaryDirectory() as folder:
             self.assertIn('track stage ok', host_run(self, folder, [ROOT / 'tests/fixtures/track_stage.cpp']))

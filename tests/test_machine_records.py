@@ -125,6 +125,7 @@ static void check() {
 int main() {
     EXPECT(sdk_companion_machines && !sdk_companion_machines[0].id);  // before the first build: none
     EXPECT(sdk_synth_control_count == 0);
+@SLOTS@
     sdk_machine_tables();
     check();
     // A later build (the other role's) writes the same bytes at the same places.
@@ -152,11 +153,17 @@ def records_source(machines):
 
 def stubs(sources):
     """Every machine symbol the records name (their own objects define them), as host data."""
-    # Asm-labelled names, and a padMix kit's method table, which keeps its C name.
+    # Let the compiler place the data and the functions below in their own sections.
+    # Only explicit asm labels bypass the host's C name decoration.
     pattern = r'__asm__\("([A-Za-z0-9_]+)"\)|extern const void\* const ([A-Za-z0-9_]+)\[\];'
-    names = sorted({a or b for source in sources for a, b in re.findall(pattern, source)
-                    if not (a or b).endswith('_record') and not (a or b).startswith('sdk_')})
-    return ''.join(f'__asm__(".globl {n}\\n.data\\n.balign 4\\n{n}:\\n.long 0\\n");\n' for n in names) + '''
+    definitions = set()
+    for source in sources:
+        for label, table in re.findall(pattern, source):
+            if table:
+                definitions.add(f'extern "C" const void* const {table}[] = {{nullptr}};\n')
+            elif not label.endswith('_record') and not label.startswith('sdk_'):
+                definitions.add(f'extern "C" const unsigned {label} __asm__("{label}") = 0;\n')
+    return ''.join(sorted(definitions)) + '''
 #include "synth_controls.hpp"
 namespace opxy { namespace platform {
 void control_tenths(char* text, u32, const char*) { text[0] = 0; }
@@ -169,7 +176,7 @@ void control_division(char* text, i32) { text[0] = 0; }
 
 @unittest.skipUnless(HOST_CXX, 'No working host C++ compiler (set OPXY_TEST_HOST_CXX)')
 class RecordTables(unittest.TestCase):
-    def build(self, machines, folder):
+    def build(self, machines, folder, slots=()):
         folder = Path(folder)
         check_track_controls(machines)
         sources = []
@@ -180,8 +187,10 @@ class RecordTables(unittest.TestCase):
         (folder / 'stubs.cpp').write_text(stubs([s.read_text(encoding='utf-8') for s in sources]), encoding='utf-8')
         tables = ''.join(f'    table("{member}", &MachineRecord::{member}, {pointer}, {count});\n'
                          for member, pointer, count in TABLES)
-        (folder / 'check.cpp').write_text(CHECK.replace('@TABLES@', tables).replace('@COUNT@', str(len(machines) + 1)),
-                                          encoding='utf-8')
+        slot_checks = ''.join(f'    EXPECT(sdk_machine_records[{i}]->auto_portamento == {slot});\n'
+                              for i, slot in enumerate(slots))
+        (folder / 'check.cpp').write_text(CHECK.replace('@TABLES@', tables).replace('@COUNT@', str(len(machines) + 1))
+                                         .replace('@SLOTS@', slot_checks), encoding='utf-8')
         binary = folder / ('check.exe' if os.name == 'nt' else 'check')
         command = [HOST_CXX, '-std=c++11', '-O1', '-Wall', '-Werror', '-Wno-unused-function',
                    '-D__builtin_bfin_ssync()=__sync_synchronize()',
@@ -201,6 +210,18 @@ class RecordTables(unittest.TestCase):
         # Every table holds rows, so each copy is exercised.
         self.assertTrue(all(int(n) > 0 for n in counts.values()), counts)
         self.assertEqual(int(counts['companion']), len(machines) - 1)  # all but the player
+
+    def test_one_pad_mix_kit_supplies_its_own_send_row(self):
+        kit = variant('probekit21', 'probemix', padMix=1)
+        with tempfile.TemporaryDirectory(prefix='records-') as folder:
+            counts = self.build([kit], folder)
+        self.assertEqual(int(counts['send']), 1)
+
+    def test_generated_records_hold_the_declared_portamento_slot_or_zero(self):
+        machines = [fixture('probesynth'), variant('probesynth', 'probeauto', autoPortamento=4),
+                    fixture('probevelocity'), variant('probevelocity', 'probeboth', autoPortamento=4)]
+        with tempfile.TemporaryDirectory(prefix='records-') as folder:
+            self.build(machines, folder, slots=(4, 4, 0, 0))  # Records are sorted by ID.
 
     def test_one_machine_and_a_selection_of_each_kind(self):
         for machines in ([fixture('probefx')], [fixture('probepads')], [fixture('probekit25'), fixture('probesynth')]):

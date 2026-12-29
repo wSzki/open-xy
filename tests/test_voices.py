@@ -151,13 +151,13 @@ extern "C" bool sdk_idle_register(const void* methods, int (*settled)(void*)) {
     ask = settled;
     return true;
 }
-typedef int (*Start)(void*);
+typedef int (*Start)(void*, opxy::u32, opxy::u32);
 typedef int (*Render)(void*, opxy::i32*, const opxy::i32*);
 const opxy::i32 parameters[8] = {};
 int main() {
     void* h = probe_factory(3);
     const void* const* table = *static_cast<const void* const* const*>(h);
-    reinterpret_cast<Start>(const_cast<void*>(table[4]))(h);
+    reinterpret_cast<Start>(const_cast<void*>(table[4]))(h, 60u, 100u);
     opxy::i32 out[opxy::block_frames];
     if (ask) return 2;  // nothing registered before a render
     reinterpret_cast<Render>(const_cast<void*>(table[2]))(h, out, parameters);
@@ -173,7 +173,7 @@ int main() {
     reinterpret_cast<Render>(const_cast<void*>(table[2]))(h, out, parameters);
     if (!ask(h)) return 6;
     // A note again in place: its own peak, its own count.
-    reinterpret_cast<Start>(const_cast<void*>(table[4]))(h);
+    reinterpret_cast<Start>(const_cast<void*>(table[4]))(h, 60u, 100u);
     if (ask(h)) return 7;
     reinterpret_cast<Render>(const_cast<void*>(table[2]))(h, out, parameters);
     if (ask(h)) return 8;

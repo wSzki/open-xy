@@ -1,70 +1,52 @@
-// Stock OS 1.2.1 file access for track control's saved data
-// (track_control_project.cpp), in a namespace of its own: the project companion
-// (project_companion.cpp) keeps its own copy, and host tests build both in one unit.
+// One checked output stream for the envelope, track controls and step locks.
+// Startup passes it through the optional services' existing opaque file argument.
 #pragma once
-#include "stock.hpp"
+#include <opxy/types.hpp>
 
-namespace kept_files { namespace {
-using opxy::u32;
-using opxy::platform::stock;
+namespace opxy { namespace platform {
+const u32 kCompanionLimit = 64 * 1024;
 
-typedef void File;
-// newlib, as stock's project reader and writer call it (8d590d7c, 8d590e28, 8d591304, 8d590da2).
-File* file_open(const char* path, const char* mode) {
-    return stock<File*(const char*, const char*)>(0x8fed0348)(path, mode);
-}
-u32 file_read(void* data, u32 size, u32 count, File* file) {
-    return stock<u32(void*, u32, u32, File*)>(0x8fed05bc)(data, size, count, file);
-}
-u32 file_write(const void* data, u32 size, u32 count, File* file) {
-    return stock<u32(const void*, u32, u32, File*)>(0x8fed0780)(data, size, count, file);
-}
-void file_close(File* file) { stock<int(File*)>(0x8fed00ae)(file); }
+struct CompanionDigest {
+    u32 bytes = 0, crc = 0;
+    bool operator==(const CompanionDigest& other) const { return bytes == other.bytes && crc == other.crc; }
+    void add(const unsigned char* data, u32 count);
+};
 
-const u32 kPathBytes = 256;
-unsigned char chunk[4096];
-char companion[kPathBytes];
-u32 crc_table[256];
-
-// zlib's CRC-32.
-u32 crc32(u32 crc, const unsigned char* data, u32 count) {
-    if (!crc_table[1]) {
-        for (u32 i = 0; i < 256; ++i) {
-            u32 c = i;
-            for (int bit = 0; bit < 8; ++bit) c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
-            crc_table[i] = c;
+class CompanionWriter {
+public:
+    explicit CompanionWriter(void* file) : file_(file) {}
+    void put(const char* s) { while (*s) byte(*s++); }
+    void byte(char c) {
+        if (count_ == sizeof buffer_) flush();
+        if (digest.bytes + count_ == kCompanionLimit) failed = true;
+        if (!failed) buffer_[count_++] = static_cast<unsigned char>(c);
+    }
+    void number(u32 v) {
+        char digits[10];
+        u32 count = 0;
+        do { digits[count++] = static_cast<char>('0' + v % 10); v /= 10; } while (v);
+        while (count) byte(digits[--count]);
+    }
+    void hex(u32 v) {
+        for (int shift = 28; shift >= 0; shift -= 4) byte("0123456789abcdef"[(v >> shift) & 15]);
+    }
+    void base64(const unsigned char* data, u32 bytes) {
+        const char* digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (u32 i = 0; i < bytes; i += 3) {
+            const u32 n = bytes - i, v = data[i] << 16 | (n > 1 ? data[i + 1] << 8 : 0) | (n > 2 ? data[i + 2] : 0);
+            byte(digits[v >> 18]);
+            byte(digits[v >> 12 & 63]);
+            byte(n > 1 ? digits[v >> 6 & 63] : '=');
+            byte(n > 2 ? digits[v & 63] : '=');
         }
     }
-    crc = ~crc;
-    while (count--) crc = crc_table[(crc ^ *data++) & 0xff] ^ (crc >> 8);
-    return ~crc;
-}
+    void flush();
+    CompanionDigest digest;
+    bool failed = false;
 
-// The project's bytes as saved: false when it cannot be read back.
-bool measure(const char* path, u32& bytes, u32& crc) {
-    File* file = file_open(path, "rb");
-    if (!file) return false;
-    bytes = crc = 0;
-    for (u32 count; (count = file_read(chunk, 1, sizeof chunk, file)) != 0;) {
-        crc = crc32(crc, chunk, count);
-        bytes += count;
-    }
-    file_close(file);
-    return true;
-}
-
-// song.xy -> song.oxy; false for any other name.
-bool companion_path(const char* path) {
-    u32 length = 0;
-    while (path[length]) ++length;
-    if (length < 4 || length + 2 >= kPathBytes || path[length - 3] != '.' || path[length - 2] != 'x' ||
-        path[length - 1] != 'y')
-        return false;
-    for (u32 i = 0; i < length - 2; ++i) companion[i] = path[i];
-    companion[length - 2] = 'o';
-    companion[length - 1] = 'x';
-    companion[length] = 'y';
-    companion[length + 1] = 0;
-    return true;
-}
+private:
+    void* file_;
+    u32 count_ = 0;
+    static unsigned char buffer_[1024];  // GUI save path only, not on the firmware stack
+};
 }}

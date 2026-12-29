@@ -2,14 +2,43 @@
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tooling.pipeline import config
+from tooling.formats import sha
+from tooling.pipeline import config, save_json
 from tools import check_browser_firmware as release
 
 
 class BrowserFirmware(unittest.TestCase):
+    def test_an_explicit_fit_reference_is_not_a_native_package(self):
+        machines = [SimpleNamespace(id=n) for n in ('fm2op', 'custom')]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / 'source'
+            (source / 'analysis').mkdir(parents=True)
+            firmware = root / 'selection.ldr'
+            firmware.write_bytes(b'checked reference bytes')
+            report = dict(status='browser-fit-only', requested=['fm2op', 'custom'], linked=['fm2op'],
+                          omitted=['custom'], overflow='2080772/2080768 bytes', profiling=True)
+            save_json(source / 'analysis/compile-report.json', report)
+            save_json(source / 'browser-fit.json', dict(report, os_sha256=sha(firmware.read_bytes())))
+            fit = release.browser_reference(source)
+            release.check_reference(source, fit, machines, ['fm2op'], firmware)
+            firmware.write_bytes(b'wrong image')
+            with self.assertRaisesRegex(ValueError, 'fit reference'):
+                release.check_reference(source, fit, machines, ['fm2op'], firmware)
+            (source / 'candidate').mkdir()
+            with self.assertRaisesRegex(ValueError, 'cannot contain a native deployment'):
+                release.browser_reference(source)
+            (source / 'browser-fit.json').unlink()
+            save_json(source / 'manifest.json', dict(profiling=True))
+            (source / 'candidate/os.ldr').write_bytes(firmware.read_bytes())
+            with self.assertRaisesRegex(ValueError, 'complete native package'):
+                release.check_reference(source, release.browser_reference(source), machines, ['fm2op'], firmware)
+            release.check_reference(source, None, machines, ['fm2op', 'custom'], firmware)
+
     def test_drumline_services_apply_only_when_its_extension_is_selected(self):
         kit = {'profile': config(), 'machines': [{'id': 'synth', 'kind': 'synth'}],
                'extensions': [{'id': 'drumline_page', 'drumline_page': {'label': 'Drumline'}}]}

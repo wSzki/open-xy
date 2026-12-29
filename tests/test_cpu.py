@@ -43,7 +43,7 @@ class Benchmarks(unittest.TestCase):
             cpu._reference.clear()
             self.assertGreater(cpu.reference_cost(HOST_CXX, scratch), 0)
             # probesources also compiles its extra translation unit and include folder.
-            for name in ('probesynth', 'probesources', 'probefx'):
+            for name in ('probesynth', 'probevelocity', 'probesources', 'probefx'):
                 with self.subTest(machine=name):
                     line = cpu.summary(fixture(name), HOST_CXX, scratch)
                     self.assertRegex(line, r'about [\d,]+ Blackfin instructions per (voice|effect) block')

@@ -22,6 +22,7 @@
 #include "synth_controls.hpp"
 #include "voice_zero.hpp"
 #include <opxy/q31.hpp>
+#include <opxy/voice_note.hpp>
 @AUDIO_INCLUDE@@IDLE_INCLUDE@@SHIFT_ROW@// Stock assembly imports use explicit names; all other C symbols keep the ABI prefix.
 extern "C" {
 void* @PREFIX@_factory(opxy::u32) __asm__("@PREFIX@_factory");
@@ -34,13 +35,16 @@ opxy::u32 sdk_voice_ticks() __asm__("sdk_voice_ticks");
 @IDLE_DECLARATIONS@@SWEEP_DECLARATIONS@}
 using Voice = @NAMESPACE@::Voice;
 using Shared = @NAMESPACE@::Shared;
+// The linked module records actual callback selection, not the declared SDK version.
+extern "C" const opxy::u8 @PREFIX@_voice_velocity __asm__("@PREFIX@_voice_velocity") =
+    sdk_voice_note::enabled<Voice, Shared>();
 // Stock's voice indices; every one gets a handle.
 const opxy::u32 kVoiceIndices = 256;
 // One per stock index, 12 bytes: the method table first, as stock reads it.
 // seen: the block it last rendered in; asked: the block its note began to wait
 // for a voice; slot: its voice plus one, or 0; wants: its note started but lost
-// its wait for a voice.
-struct Handle { const void* const* vtable; opxy::u16 seen, asked; opxy::u8 slot, wants@RELEASE_STATE@; };
+// its wait for a voice; velocity: the latest strike, even while waiting.
+struct Handle { const void* const* vtable; opxy::u16 seen, asked; opxy::u8 slot, wants, velocity@RELEASE_STATE@; };
 static_assert(sizeof(void*) != 4 || sizeof(Handle) == 12, "Handle layout");
 // owner: a voice ID, or 0 when free. born: the block its note started in,
 // since: the tick. next: the voice ID of a note waiting while this one fades.
@@ -52,7 +56,7 @@ struct Slot { @SLOT_VOICE@opxy::u32 owner, since, next; opxy::u16 born;@IDLE_SLO
 const opxy::u32 kStockVoices = 27;
 const opxy::u32 kVoices = (@CAPACITY@ < kStockVoices ? @CAPACITY@ : kStockVoices) + 1;
 static Slot voices[kVoices];
-@VOICE_ARENA@static Shared shared;
+@SHIFT_STORAGE@@VOICE_ARENA@static Shared shared;
 @AUDIO_STORAGE@static_assert(sizeof(Voice) == @VOICE_BYTES@, "Declared voice size differs from the compiled type");
 static_assert(alignof(Voice) == @VOICE_ALIGNMENT@, "Declared voice alignment differs from the compiled type");
 static_assert(alignof(Voice) >= 4 && sizeof(Voice) % 4 == 0, "A voice is cleared in whole words");
@@ -87,6 +91,10 @@ static bool sounding(const Slot& slot, opxy::u32 now) {
     if (now - counted > kSilent && now - slot.since > kSilent) return false;
     return age(handles[slot.owner - 1].seen) <= 2 || age(slot.born) <= 2;
 }
+static void start_note(Voice& voice, const Handle* handle, opxy::u32 id) {
+    sdk_voice_note::call(voice, shared, handle->velocity);
+    @NAMESPACE@::start(voice, shared, id);
+}
 // Gives a voice to a note: zeroed, initialized and started.
 static void begin(Slot& slot, Handle* handle, opxy::u32 now) {
     const opxy::u32 id = owner(handle);
@@ -99,13 +107,13 @@ static void begin(Slot& slot, Handle* handle, opxy::u32 now) {
     handle->slot = static_cast<opxy::u8>(&slot - voices + 1);
     handle->wants = 0;
 @IDLE_BEGIN@    @NAMESPACE@::initialize(@VOICE_OF_SLOT@, shared, id);
-    @NAMESPACE@::start(@VOICE_OF_SLOT@, shared, id);
+    start_note(@VOICE_OF_SLOT@, handle, id);
 @RELEASE_PENDING@
 }
 // Ends a voice's note; a note waiting for the voice starts in it.
 static void release(Slot& slot, opxy::u32 now) {
     @NAMESPACE@::destroy(@VOICE_OF_SLOT@, shared, slot.owner);
-    slot.owner = 0;
+@SHIFT_RELEASE@    slot.owner = 0;
     if (slot.next) begin(slot, &handles[slot.next - 1], now);
 }
 // The voice a handle's note waits for while that voice's note fades, if any.
@@ -179,22 +187,29 @@ static void acquire(Handle* handle, opxy::u32 now, bool steal) {
 }
 extern "C" {
 extern const void* const @PREFIX@_vtable[];
-@IDLE_SETTLED@// A note keeps its handle's voice or takes one (see acquire).
-int @PREFIX@_start(void* self) {
+@IDLE_SETTLED@// Stock loads numeric pitch and velocity bytes at 8d51b188/8d51b18c, then
+// calls synth vtable +0x10 at 8d51b1ae. Pitch-only retunes bypass this entry.
+int @PREFIX@_start(void* self, opxy::u32 /*pitch*/, opxy::u32 velocity) {
 @VOICE_START_GUARD@    Handle* handle = static_cast<Handle*>(self);
 @RELEASE_CLEAR@
+    handle->velocity = sdk_voice_note::bounded(velocity);
     const opxy::u32 now = sdk_voice_ticks();
     // Once the machine has stopped rendering, no block counts and sweep has not
     // run: release every ended voice before the new note takes one.
     if (now - counted > kSilent) sweep(now);
-    if (pending(handle)) return 0;  // it starts once the voice it waits for is free
+    if (pending(handle)) {
+        // A restart renews the wait too: forget() must age this strike,
+        // not the earlier one whose voice has yet to fade.
+        handle->asked = blocks;
+        return 0;
+    }
     // Stock calls the factory before each note, which frees a held voice; a
     // start without it restarts the note in place.
     if (Slot* slot = held(handle)) {
         if (!slot->next) {
             slot->born = blocks;
             slot->since = now;
-@IDLE_START@            @NAMESPACE@::start(@VOICE_OF_HELD@, shared, owner(handle));
+@IDLE_START@            start_note(@VOICE_OF_HELD@, handle, owner(handle));
             return 0;
         }
         release(*slot, now);  // its voice is fading for another note: find another
@@ -212,6 +227,7 @@ static void end(Handle* handle) {
     }
     handle->slot = 0;
     handle->wants = 0;
+    handle->velocity = 0;
 }
 int @PREFIX@_destroy(void* self) {
     end(static_cast<Handle*>(self));

@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {buildAssets, presetFiles, presetPath, sha256} from '../builder/core.mjs';
+import {buildAssets, presetFiles, presetPath, sha256, zipFiles} from '../builder/core.mjs';
+import {Device} from '../builder/mtp.mjs';
+import {fakeDevice} from './fixtures/mtp.mjs';
 
 const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 // Catalog entries as the Python SDK writes them (any valid Q15 defaults).
@@ -205,6 +207,75 @@ test("an aux machine's presets install as files, with the init of the role it re
     ['content/aux_presets/brain/init.json', 'brain'], ['content/aux_presets/other/a.json', 'other'],
     ['content/aux_presets/morph/../a.json', 'morph']])
     assert.throws(() => presetFiles({id: 'morph', catalog: '', auxPresets: {[path]: preset(type)}}), /Invalid aux preset/);
+});
+
+test('Soft Move keeps the native aux filename and bytes through ZIP and direct install', async () => {
+  // tooling.adapters.aux_preset_files for probesynth with Soft Move (first control 0.5).
+  const path = 'content/aux_presets/probesynth/soft move.json';
+  const original = {params:[16384,16384,21299,16384,0,0,0,0], platform:'OP-XY', type:'probesynth', version:1};
+  const aux = {...machines[0], catalog:'', auxPresets:{
+    'content/aux_presets/cv/init.json': JSON.stringify({platform:'OP-XY', type:'cv', version:1}),
+    [path]: JSON.stringify(original),
+  }};
+  const {kit, catalog} = await fixture([aux]);
+  const files = await buildAssets(kit, [aux.id], catalog, numbers);
+  const bytes = new TextEncoder().encode(JSON.stringify(original, null, 2) + '\n');
+  assert.deepEqual(files[path], bytes);
+  const archive = Buffer.from(zipFiles(files));
+  // Follow the central directory to the corresponding stored local entry.
+  const end = archive.length - 22;
+  const entries = new Map();
+  for (let at = archive.readUInt32LE(end + 16); at < end;) {
+    const length = archive.readUInt16LE(at + 28);
+    const name = archive.toString('utf8', at + 46, at + 46 + length);
+    const local = archive.readUInt32LE(at + 42), start = local + 30 + length;
+    assert.equal(archive.toString('utf8', local + 30, start), name);
+    entries.set(name, archive.subarray(start, start + archive.readUInt32LE(at + 24)));
+    at += 46 + length;
+  }
+  assert.deepEqual(entries.get(path), Buffer.from(bytes));
+
+  const {device, state} = fakeDevice();
+  let pending;
+  const transport = new Device(device, {exclusive: work => work(), read: async () => structuredClone(pending),
+    reserve: async record => { pending = structuredClone(record); }, finish: async () => { pending = undefined; }});
+  await transport.open();
+  try { assert.equal(await transport.install(files), true); }
+  finally { await transport.close(); }
+  assert.deepEqual(state.read(path), bytes);
+  assert.equal(pending, undefined);
+});
+
+test('aux names and bundle paths reject traversal, malformed names and FAT collisions', async () => {
+  const data = Uint8Array.of(1), folder = 'content/aux_presets/probesynth/';
+  const preset = JSON.stringify({type:'probesynth', platform:'OP-XY', version:1, params:Array(8).fill(0)});
+  for (const leaf of ['../soft.json', 'sub/soft.json', 'soft\\move.json', ' Soft.json', 'soft\tmove.json',
+    'bad\0name.json', 'Soft Move.json', '.json', 'soft move.json ', 'x'.repeat(16) + '.json']) {
+    const path = folder + leaf;
+    assert.throws(() => presetFiles({...machines[0], catalog:'', auxPresets:{[path]:preset}}), /Invalid aux preset/);
+    assert.throws(() => zipFiles({[path]:data}), /bundle path/i);
+  }
+  for (const path of ['content//x', '/file', './file', 'content/.', 'content/..', 'a/', 'content/ leading.json',
+    'os.ldr/x', 'OS.LDR', 'image.tfw', 'content/aux_presets/cv/not-init.json', 'Content/aux_presets/probesynth/a.json',
+    'content/dir /x', 'content/a./x', 'content/bad?.svg', 'x'.repeat(255)])
+    assert.throws(() => zipFiles({[path]:data}), /bundle path/i);
+  for (const [a, b] of [['content/a', 'content/A'], ['Content/a', 'content/b'], ['a/b', 'a'], ['a', 'a/b']])
+    assert.throws(() => zipFiles({[a]:data, [b]:data}), /bundle path/i);
+  const machine = {...machines[0], catalog:'', auxPresets:{[folder + 'soft move.json']:preset}};
+  const {kit, catalog} = await fixture([machine, machine]);
+  await assert.rejects(buildAssets(kit, [machine.id], catalog, numbers), /collision/i);
+});
+
+test('two aux machines can share an identical stock init, but cannot overwrite it', async () => {
+  const path = 'content/aux_presets/cv/init.json';
+  const init = {platform:'OP-XY', type:'cv', version:1};
+  const aux = id => ({...machines[0], id, catalog:'', auxPresets:{[path]:JSON.stringify(init)}});
+  const selected = ['probesynth', 'morph'], both = selected.map(aux);
+  const {kit, catalog} = await fixture(both);
+  const files = await buildAssets(kit, selected, catalog, numbers);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(files[path])), init);
+  both[1].auxPresets[path] = JSON.stringify({...init, version:2});
+  await assert.rejects(buildAssets(kit, selected, catalog, numbers), /collision/i);
 });
 
 test('a build refuses more aux presets than the OP-XY lists', async () => {

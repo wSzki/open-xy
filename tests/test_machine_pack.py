@@ -152,7 +152,7 @@ class SharedBuildTests(unittest.TestCase):
 
 
 def ci_synth_folder(folder):
-    """The probesynth fixture as a synth reading the last control touched (opxy/control_interaction.hpp)."""
+    """The probesynth fixture with control_interaction and automatic portamento."""
     import shutil
     from machine_fixtures import FOLDER
     shutil.copytree(FOLDER / 'probesynth', folder)
@@ -160,9 +160,10 @@ def ci_synth_folder(folder):
         f.write_text(f.read_text(encoding='utf-8').replace('probesynth', 'probeci'), encoding='utf-8', newline='\n')
     definition = json.loads((folder / 'definition.json').read_text(encoding='utf-8'))
     definition.update(id='probeci', name='Probe CI')
+    definition['resources']['autoPortamento'] = 4
     (folder / 'definition.json').write_text(json.dumps(definition), encoding='utf-8')
     machine = json.loads((folder / 'machine.json').read_text(encoding='utf-8'))
-    machine['sdk'] = '1.20'  # the last control touched
+    machine['sdk'] = '1.33'
     machine.pop('identity', None)
     (folder / 'machine.json').write_text(json.dumps(machine), encoding='utf-8')
     display = folder / 'display.cpp'
@@ -204,7 +205,7 @@ class KitVariants(unittest.TestCase):
                 machine_at(directory / 'probeci')]
         self.assertEqual(native.machine_build(profile, pack[-1]), dict(defines=[], headers=['control_interaction']))
         carried = native.carried_variants(profile, site)
-        self.assertEqual(carried, dict(services=['amp_envelope', 'kit_controls', 'played_pad', 'track_instrument'],
+        self.assertEqual(carried, dict(services=['amp_envelope', 'autoPortamento', 'kit_controls', 'played_pad', 'track_instrument'],
                                        defines=[d for d in native.DEFINE_ORDER if d in native.VARIANT_DEFINES], headers=['control_interaction']))
         site_build = native.shared_build(profile, site)
         checked = 0
@@ -217,12 +218,12 @@ class KitVariants(unittest.TestCase):
                 self.assertEqual(result, dict(target=native.shared_build(profile, union)), [m.id for m in chosen])
                 checked += 1
         self.assertEqual(checked, 32)
-        # Without them a site carries nothing for them: no kit, no player, a header its machines include.
+        # Without a kit or player, the independent service and header are still available.
         self.assertEqual(native.carried_variants(profile, [fixture('probesynth')]),
-                         dict(services=[], defines=[], headers=['control_interaction']))
+                         dict(services=['autoPortamento'], defines=[], headers=['control_interaction']))
         self.assertEqual(native.carried_variants(profile, [pack[-1], fixture('probekit23')]),
                          dict(services=[], defines=[native.MODEL_EDIT_DEFINE], headers=[]))
-        # A site whose kit has the drum-kit controls without an amp envelope carries the envelope alone.
+        # A site with the drum-kit controls but no amp envelope carries it and portamento.
         import shutil
         shutil.copytree(FOLDER / 'probekit23', directory / 'probekit23')
         definition = json.loads((directory / 'probekit23/definition.json').read_text(encoding='utf-8'))
@@ -230,7 +231,8 @@ class KitVariants(unittest.TestCase):
         (directory / 'probekit23/definition.json').write_text(json.dumps(definition), encoding='utf-8')
         controls = machine_at(directory / 'probekit23')
         self.assertEqual(native.carried_variants(profile, [controls]),
-                         dict(services=['amp_envelope'], defines=[native.MODEL_EDIT_DEFINE], headers=['control_interaction']))
+                         dict(services=['amp_envelope', 'autoPortamento'], defines=[native.MODEL_EDIT_DEFINE],
+                              headers=['control_interaction']))
         amp = dict(kind='drum', services=sorted(active_services(profile, native.service_users([fixture('probekit23')]))),
                    **native.machine_build(profile, fixture('probekit23')))
         site_build = native.shared_build(profile, [controls])

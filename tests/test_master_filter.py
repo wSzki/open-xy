@@ -270,8 +270,6 @@ class MasterFilter(unittest.TestCase):
                     'void display(DisplayState& s,const draw::Input&,Frame& f){++s.count;f={};} }}}\n')
                 entry=extensions.extension_at(fixture.root);entries.append(entry)
                 source=extensions.generate_extension(folder,entry);obj=folder/(name+'.o');objects.append(obj)
-                panel=folder/('panel_'+name)/'panel.cpp'
-                panel.write_text(panel.read_text().replace((PLATFORM/'master_processor_panel.hpp').as_posix(),(folder/'master_processor_panel.hpp').as_posix()))
                 result=subprocess.run([services.HOST_CXX,'-std=c++11','-O2','-Wall','-Werror',
                     '-I'+str(folder),'-I'+str(ROOT/'sdk/include'),'-I'+str(PLATFORM),'-I'+str(fixture.root),'-c',str(source),'-o',str(obj)],
                     capture_output=True,text=True,timeout=120)

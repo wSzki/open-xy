@@ -53,13 +53,13 @@ int main() {
     };
     if (!render(h)) return 2;
     for (unsigned i = 1; i <= 128; ++i) if (guarded[i]) return 3;
-    probe_start(h);
+    probe_start(h, 60u, 100u);
     if (!render(h)) return 4;
     for (unsigned i = 0; i < 64; ++i)
         if (guarded[1+2*i] != 1000+int(i) || guarded[2+2*i] != -3000-2*int(i)) return 5;
     // Fill the spare, then take a sounding voice. Both channels fade together.
-    void* other = probe_factory(1); probe_start(other); render(other);
-    void* next = probe_factory(2); probe_start(next);
+    void* other = probe_factory(1); probe_start(other, 61u, 100u); render(other);
+    void* next = probe_factory(2); probe_start(next, 62u, 100u);
     Slot* taken = pending(static_cast<Handle*>(next)); if (!taken) return 6;
     void* previous = &handles[taken->owner - 1];
     if (!render(previous) || guarded[1] <= 0 || guarded[2] >= 0 || guarded[127] || guarded[128]) return 7;
@@ -151,7 +151,7 @@ class StereoSynth(unittest.TestCase):
             (folder / 'engine.cpp').write_text(ENGINE)
             source = generate_voice_preview(folder, definition())
             binary = folder / 'engine.wasm'
-            self.run_command([WASM_CXX, *FLAGS, '-I' + str(ROOT / 'sdk/include'), source,
+            self.run_command([WASM_CXX, *FLAGS, '-I' + str(ROOT), '-I' + str(ROOT / 'sdk/include'), source,
                               ROOT / 'sdk/platform/blackfin/memory.cpp', '-o', binary, '-Wl,--no-entry',
                               '-Wl,-z,stack-size=16384', f'-Wl,--initial-memory={MEMORY}',
                               f'-Wl,--max-memory={MEMORY}', *('-Wl,--export=' + x for x in VOICE_EXPORTS)])

@@ -67,6 +67,8 @@ refuses other Homebrew versions and `build-linux.sh` other Debian package
 versions. A rebuilt tool gets a new reviewed entry and
 a new `TOOLCHAINS_SHA256`; never relax a hash to admit it.
 
+## Arithmetic helpers
+
 Machines that use floating-point or 64-bit arithmetic may need compiler
 helpers. The SDK selects only the required arithmetic members and their
 dependencies from the hash-checked `lib/gcc/bfin-elf/8.0.0/libgcc.a`; it
@@ -74,16 +76,38 @@ keeps the SDK's existing integer division implementations. Browser kits
 select the same helpers for each chosen collection. Builds that need no
 helpers gain no runtime objects.
 
-The Windows compiler profile includes this archive. The current macOS
-profile does not, so a native build needing these helpers fails with
-`no authenticated arithmetic runtime`. Other macOS builds are unaffected.
+The Windows bundle includes this archive. On Apple silicon, the original
+macOS bundle still works without it. To add the helpers to new or existing
+tools, give `toolchain fetch` the **target** `libgcc.a` from the Windows
+release, not a Windows compiler, DLL or host library:
+
+```sh
+runtime_dir=$(mktemp -d)
+unzip -j "$HOME/Downloads/open-xy-toolchain-windows-x86_64.zip" \
+  open-xy-toolchain-windows-x86_64/lib/gcc/bfin-elf/8.0.0/libgcc.a -d "$runtime_dir"
+python3 sdk.py toolchain fetch --target-runtime "$runtime_dir/libgcc.a"
+```
+
+For tools outside `local/toolchain`, add
+`--dir <compiler-root>`. For a fresh offline install, also give `--archive`
+the **macOS** zip. Both compilers target `bfin-elf` from the same GCC 8 fork.
+The installer checks the target archive against the Windows compiler's
+existing pin. It does not install any Windows host tools. Each build checks
+the installed archive again and records its hash under `compiler` in
+`compile-report.json`. The `runtime` list names only the linked members.
+Use the same toolchain contents for an independent rebuild.
+
+Without an authenticated archive, a build that needs a helper fails with
+`no authenticated arithmetic runtime`. An installed archive with the wrong
+hash fails even if the build would not need helpers.
 
 These helpers are part of GCC, licensed under GPL-3.0-or-later with the GCC
-Runtime Library Exception. The toolchain download includes the license
-texts in `licenses/` and identifies the corresponding source in `SOURCES.md`;
-the source archive is published alongside it as described below. Browser kits
-that include these helpers bundle the full license and exception in their
-notices, from [`runtime.LICENSE`](../sdk/platform/blackfin/runtime.LICENSE).
+Runtime Library Exception. Both toolchains include the license texts in
+`licenses/`. The source for this particular archive is in
+`open-xy-toolchain-source-windows-x86_64.tar`, identified in the Windows
+bundle's `SOURCES.md`. Native packages that link helpers include
+[`runtime.LICENSE`](../sdk/platform/blackfin/runtime.LICENSE). Browser kits
+include its text in their notices.
 
 ## Release downloads
 
@@ -140,11 +164,11 @@ Each of these has failed a build that passed somewhere else first.
 - **Define tables once.** A `static` table in a header is copied into every
   file that includes it: one machine's memory fell from 242 to 139 KiB when
   its tables became one `extern` definition in one file.
-- **No 64-bit or bit-count helpers.** A 64-bit multiply or divide, including
-  a widening `(long long)a * b`, and `__builtin_clz` call libgcc helpers
-  (`__muldi3`, `__divdi3`, `__clzsi2`) that the module doesn't have, so the
-  link fails with `undefined reference`. 32-bit `/` and `%` link, from the
-  SDK's [own helpers](../sdk/platform/blackfin/divide.s), but are slow
+- **Budget for arithmetic helpers.** A widening multiply, a 64-bit divide
+  or `__builtin_clz` may call `__muldi3`, `__divdi3` or `__clzsi2`. These
+  require the [authenticated archive](#arithmetic-helpers) and count toward module
+  memory. 32-bit `/` and `%` use the SDK's
+  [own helpers](../sdk/platform/blackfin/divide.s), but are slow
   ([CPU](api.md#cpu)). Keep products in 32 bits or split them, as
   [`q31.hpp`](../sdk/include/opxy/q31.hpp) does, and find a top bit with a
   table or a binary search.

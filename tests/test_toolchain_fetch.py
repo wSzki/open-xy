@@ -7,9 +7,10 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import zipfile
 
-from tooling import toolchain
+from tooling import pipeline, runtime, toolchain
 
 ROOT = Path(__file__).resolve().parents[1]
 FOLDER = 'open-xy-toolchain-test'
@@ -45,6 +46,40 @@ class ToolchainFetchTests(unittest.TestCase):
             raise ValueError('Tool hash mismatch')
         with self.assertRaisesRegex(ValueError, 'remove it and fetch again'):
             toolchain.fetch(record, target, self.root / 'a.zip', check=reject)
+
+    def test_supplied_archive_inside_an_old_staging_folder_survives(self):
+        previous = self.root / 'toolchain.partial'
+        previous.mkdir()
+        source = previous / 'tools.zip'
+        record = archive(source, [f'{FOLDER}/bin/as'])
+        self.assertTrue(toolchain.fetch(record, self.root / 'toolchain', source, check=accept))
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), record['sha256'])
+
+    @patch('tooling.pipeline.host_platform', return_value='darwin-arm64')
+    def test_wrong_target_bytes_refused_before_host_install(self, _host):
+        source = self.root / 'libgcc.a'
+        source.write_bytes(b'!<arch>\n')
+        target = self.root / 'compiler'
+        host = self.root / 'tools.zip'
+        record = archive(host, [f'{FOLDER}/bin/as'])
+        with self.assertRaisesRegex(ValueError, 'Compiler file hash mismatch'):
+            toolchain.fetch(record, target, host, target_runtime=source)
+        self.assertFalse(target.exists())
+
+    @patch('tooling.pipeline.host_platform', return_value='darwin-arm64')
+    def test_overwrite_protects_the_supplement_target_through_an_alias(self, _host):
+        output = self.root / 'outside'
+        output.mkdir()
+        original = output / 'keep'
+        original.write_bytes(b'preserve')
+        compiler = self.root / 'compiler'
+        target = compiler / runtime.ARCHIVE
+        target.parent.mkdir(parents=True)
+        target.symlink_to(original)
+        inputs = pipeline.native_inputs(compiler / 'bin', compiler)
+        with self.assertRaisesRegex(ValueError, 'Output overlaps an input'):
+            pipeline.fresh_output(output, overwrite=True, keep=inputs)
+        self.assertEqual(original.read_bytes(), b'preserve')
 
     def test_rejects_wrong_hash_and_unsafe_entries_without_installing(self):
         target = self.root / 'toolchain'

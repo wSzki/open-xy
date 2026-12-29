@@ -1,9 +1,15 @@
-"""Arithmetic runtime selection uses authored ELF/archive fixtures only."""
+"""Arithmetic selection fixtures and a small native link with the pinned tools."""
+import os
+from pathlib import Path
+import shutil
 import struct
+import tempfile
 import unittest
 
-from tooling import runtime
-from tooling.formats import elf_sections
+from off_path_code import toolchain
+from tooling import native, pipeline, runtime
+from tooling import toolchain as installer
+from tooling.formats import elf32, elf_sections, sha
 
 
 def object_bytes(exports=(), imports=(), section='.text', flags=6):
@@ -122,6 +128,75 @@ class RuntimeTests(unittest.TestCase):
         discarded = runtime.normalize_member(relocated(target=4))
         self.assertEqual(elf_sections(discarded)[5][1][1], 1)
         self.assertEqual(elf_sections(discarded)[5][1][5], 0)
+
+
+@unittest.skipUnless(toolchain(), 'Set OPXY_TEST_COMPILER to the pinned Blackfin toolchain')
+class NativeRuntime(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(prefix='arithmetic link ')
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        (self.root / 'sdk').mkdir()
+        self.home = toolchain().resolve()
+        self.tools = pipeline.tool_paths(self.home / 'bin')
+        self.gcc = native.compiler_paths(self.home)
+
+    def compile(self, kind):
+        source = self.root / 'product.cpp'
+        source.write_text(f'extern "C" {kind} product({kind} a, {kind} b) {{ return a * b; }}\n', encoding='utf-8')
+        native.compile_cxx(self.gcc['cxx'], self.tools['as'], source, self.root / 'product.o')
+
+    def link(self, gcc):
+        members = native.runtime_objects(self.root, gcc, [('product.o', None, 'product')], {})
+        pipeline.execute([self.tools['ld'], '-T', pipeline.ROOT / native.LINKER, '-e', '_product',
+                          '-o', 'product.elf', 'product.o', *(runtime.object_name(m) for m in members)], cwd=self.root)
+        _, symbols = elf32((self.root / 'product.elf').read_bytes())
+        self.assertIn('_product', symbols)
+        return members, symbols
+
+    def test_integer_product_needs_no_runtime_objects(self):
+        self.compile('unsigned')
+        members, symbols = self.link(self.gcc)
+        self.assertEqual(members, [])
+        self.assertNotIn('___muldi3', symbols)
+
+    def darwin_supplement(self):
+        # Stage only the nine authenticated host files; never write to the user's toolchain.
+        compiler = self.root / 'compiler'
+        for path in [*self.tools.values(), *(self.home / name for name in self.gcc['pins'] if name != runtime.ARCHIVE)]:
+            copy = compiler / path.relative_to(self.home)
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, copy)
+        plain = native.compiler_paths(compiler)
+        self.assertNotIn(runtime.ARCHIVE, plain['pins'])
+        with self.assertRaisesRegex(ValueError, 'no authenticated arithmetic runtime'):
+            self.link(plain)
+        source = Path(os.environ.get('OPXY_TEST_RUNTIME', self.home / runtime.ARCHIVE))
+        if not source.exists() and 'OPXY_TEST_RUNTIME' not in os.environ:
+            self.skipTest('Set OPXY_TEST_RUNTIME to the pinned target libgcc.a or install it in OPXY_TEST_COMPILER')
+        self.assertEqual(installer.main(['fetch', '--dir', str(compiler), '--target-runtime', str(source)]), 0)
+        self.assertFalse(installer.fetch(installer.release_record(), compiler, target_runtime=source))
+        gcc = native.compiler_paths(compiler)
+        self.assertEqual(gcc['pins'], {**plain['pins'], runtime.ARCHIVE: sha(source.read_bytes())})
+        # A later build must reject this mutation. The admitted build must link its snapshot.
+        target = compiler / runtime.ARCHIVE
+        target.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'Compiler file hash mismatch'):
+            native.compiler_paths(compiler)
+        with self.assertRaisesRegex(ValueError, 'Compiler file hash mismatch'):
+            installer.fetch(installer.release_record(), compiler, target_runtime=source)
+        self.assertEqual(target.read_bytes(), b'changed')
+        return gcc
+
+    def test_float_product_links_only_verified_blackfin_closure(self):
+        self.compile('float')
+        self.assertIn('___mulsf3', runtime.symbols((self.root / 'product.o').read_bytes())[1])
+        gcc = self.darwin_supplement() if pipeline.host_platform() == 'darwin-arm64' else self.gcc
+        if gcc['runtime'] is None:
+            self.skipTest('The host compiler profile has no target arithmetic runtime')
+        members, symbols = self.link(gcc)
+        self.assertEqual(members, ['_mul_sf.o', '_muldi3.o', '_pack_sf.o', '_thenan_sf.o', '_unpack_sf.o'])
+        self.assertTrue({'___mulsf3', '___muldi3', '___pack_f', '___thenan_sf', '___unpack_f'} <= symbols.keys())
 
 
 if __name__ == '__main__':

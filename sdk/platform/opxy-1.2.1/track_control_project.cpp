@@ -3,7 +3,7 @@
 // with the stock role's controls kept aside (aux_tracks.cpp). Part of the
 // control service, so only builds with a track control machine link it.
 // The companion writer calls sdk_control_kept_write, through startup.cpp, with the
-// companion open, at the start of its sections.
+// checked stream, at the start of the SDK sections.
 //
 // Stock loads every project through one call of read(project, path) (8d599b10, from
 // 8d58913e in 8d5890b0), which the project companion hooks (project_companion.cpp);
@@ -15,7 +15,7 @@
 #include "project_files.hpp"
 #include "project_companion.hpp"
 #include "track_control.hpp"
-
+#include "stock.hpp"
 extern "C" opxy::u32 sdk_control_kept_write(void* file) __asm__("sdk_control_kept_write");
 extern "C" void sdk_control_kept_load(const char* path) __asm__("sdk_control_kept_load");
 extern "C" opxy::u32 sdk_project_clear(opxy::u32, opxy::u32, opxy::u32) __asm__("sdk_project_clear");
@@ -27,186 +27,9 @@ using opxy::platform::stock;
 
 const u32 kProjectLoading = 0x840a0528;
 
-// The whole companion, as large as the companion's own reader takes (kCompanionLimit).
-const u32 kReadBytes = 64 * 1024;
-char project_text[kReadBytes + 1];  // one more, to tell a longer file
-// One machine's kept bytes, as it saved them or as read back.
+// The save callback writes at most one machine's declared capacity. On load
+// the decoded entries belong to the companion hook until delivery finishes.
 unsigned char kept[opxy::control::saved_capacity];
-const char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-// Writes through a small buffer straight to the open companion.
-class Stream {
-public:
-    explicit Stream(kept_files::File* file) : file(file) {}
-    ~Stream() { flush(); }
-    void put(const char* s) { while (*s) byte(*s++); }
-    void byte(char c) {
-        if (count == sizeof buffer) flush();
-        buffer[count++] = c;
-        ++total;
-    }
-    u32 written() const { return total; }
-    void base64(const unsigned char* data, u32 bytes) {
-        for (u32 i = 0; i < bytes; i += 3) {
-            const u32 n = bytes - i, v = data[i] << 16 | (n > 1 ? data[i + 1] << 8 : 0) | (n > 2 ? data[i + 2] : 0);
-            byte(kBase64[v >> 18]);
-            byte(kBase64[v >> 12 & 63]);
-            byte(n > 1 ? kBase64[v >> 6 & 63] : '=');
-            byte(n > 2 ? kBase64[v & 63] : '=');
-        }
-    }
-private:
-    void flush() {
-        if (count) kept_files::file_write(buffer, count, 1, file);
-        count = 0;
-    }
-    kept_files::File* file;
-    char buffer[256];
-    u32 count = 0, total = 0;
-};
-
-// What this section may take, so the whole companion stays within what its readers
-// take (kReadBytes): less its envelope and this section's end (kFixedBytes) and the
-// open-xy.machines section after it, at most kEntryBytes for each machine listed,
-// and the open-xy.locks section the companion writer has sized (sdk_companion_reserved).
-u32 section_budget() {
-    const u32 kFixedBytes = 1024, kEntryBytes = 128;
-    u32 machines = 0;
-    for (const opxy::platform::CompanionMachine* m = sdk_companion_machines; m->id; ++m) ++machines;
-    // And what open-xy.locks, written after this section, takes (project_companion.cpp).
-    const u32 rest = kFixedBytes + kEntryBytes * machines + sdk_companion_reserved;
-    return rest < kReadBytes ? kReadBytes - rest : 0;
-}
-u32 length_of(const char* s) {
-    u32 n = 0;
-    while (s[n]) ++n;
-    return n;
-}
-
-// A small reader for companions any writer made: the span [at, to) of a value.
-struct Reader {
-    u32 length;
-    u32 space(u32 i) const {
-        while (i < length && (project_text[i] == ' ' || project_text[i] == '\n' || project_text[i] == '\r' || project_text[i] == '\t')) ++i;
-        return i;
-    }
-    // The end of the value at i, or 0 when it is malformed.
-    u32 end(u32 i) const {
-        if (i >= length) return 0;
-        if (project_text[i] == '"') {
-            for (++i; i < length; ++i) {
-                if (project_text[i] == '\\') ++i;
-                else if (project_text[i] == '"') return i + 1;
-            }
-            return 0;
-        }
-        if (project_text[i] == '{' || project_text[i] == '[') {
-            u32 depth = 0;
-            for (; i < length; ++i) {
-                if (project_text[i] == '"') {
-                    const u32 after = end(i);
-                    if (!after) return 0;
-                    i = after - 1;
-                } else if (project_text[i] == '{' || project_text[i] == '[') {
-                    ++depth;
-                } else if (project_text[i] == '}' || project_text[i] == ']') {
-                    if (!--depth) return i + 1;
-                }
-            }
-            return 0;
-        }
-        while (i < length && project_text[i] != ',' && project_text[i] != '}' && project_text[i] != ']' && project_text[i] != ' ' &&
-               project_text[i] != '\n' && project_text[i] != '\r' && project_text[i] != '\t')
-            ++i;
-        return i;
-    }
-    bool is(u32 at, u32 to, const char* key) const {
-        if (to - at < 2 || project_text[at] != '"') return false;
-        u32 i = at + 1;
-        for (; *key && i < to - 1; ++i, ++key)
-            if (project_text[i] != *key) return false;
-        return !*key && i == to - 1;
-    }
-    // The member `key` of the object [object, object_end): its value's span.
-    bool member(u32 object, u32 object_end, const char* key, u32& at, u32& to) const {
-        if (object >= object_end || project_text[object] != '{') return false;
-        for (u32 i = space(object + 1); i < object_end && project_text[i] == '"';) {
-            const u32 key_end = end(i);
-            const u32 colon = key_end ? space(key_end) : object_end;
-            if (colon >= object_end || project_text[colon] != ':') return false;
-            const u32 value = space(colon + 1), value_end = end(value);
-            if (!value_end || value_end > object_end) return false;
-            if (is(i, key_end, key)) {
-                at = value;
-                to = value_end;
-                return true;
-            }
-            const u32 next = space(value_end);
-            if (next >= object_end || project_text[next] != ',') return false;
-            i = space(next + 1);
-        }
-        return false;
-    }
-    bool number(u32 at, u32 to, u32& v) const {
-        v = 0;
-        if (at >= to) return false;
-        for (u32 i = at; i < to; ++i) {
-            if (project_text[i] < '0' || project_text[i] > '9' || v > 400000000) return false;
-            v = v * 10 + static_cast<u32>(project_text[i] - '0');
-        }
-        return true;
-    }
-    bool hex(u32 at, u32 to, u32& v) const {
-        v = 0;
-        if (to - at != 10 || project_text[at] != '"') return false;
-        for (u32 i = at + 1; i < to - 1; ++i) {
-            const char c = project_text[i];
-            const u32 d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 16;
-            if (d > 15) return false;
-            v = v << 4 | d;
-        }
-        return true;
-    }
-    // A base64 string into kept: its byte count, or 0.
-    u32 base64(u32 at, u32 to, u32 capacity) const {
-        if (to - at < 2 || project_text[at] != '"' || (to - at - 2) % 4) return 0;
-        u32 count = 0;
-        for (u32 i = at + 1; i + 4 <= to - 1; i += 4) {
-            u32 v = 0, pad = 0;
-            for (u32 j = 0; j < 4; ++j) {
-                const char c = project_text[i + j];
-                u32 d = 64;
-                for (u32 k = 0; k < 64; ++k)
-                    if (kBase64[k] == c) d = k;
-                if (c == '=' && i + 4 == to - 1 && j >= 2) d = 0, ++pad;
-                if (d > 63 || (pad && c != '=')) return 0;
-                v = v << 6 | d;
-            }
-            for (u32 j = 0; j < 3 - pad; ++j) {
-                if (count >= capacity) return 0;
-                kept[count++] = static_cast<unsigned char>(v >> (16 - 8 * j));
-            }
-        }
-        return count;
-    }
-};
-
-// The companion's "open-xy.control" object, when the companion matches the
-// project's bytes.
-bool kept_section(const Reader& r, u32 bytes, u32 crc, u32& at, u32& to) {
-    const u32 root = r.space(0), root_end = r.end(root);
-    u32 a, b, c, d, v;
-    if (!root_end || !r.member(root, root_end, "format", a, b) || !r.is(a, b, "open-xy-project")) return false;
-    if (!r.member(root, root_end, "version", a, b) || !r.number(a, b, v) || v != 1) return false;
-    if (!r.member(root, root_end, "project", a, b)) return false;
-    if (!r.member(a, b, "bytes", c, d) || !r.number(c, d, v) || v != bytes) return false;
-    if (!r.member(a, b, "crc32", c, d) || !r.hex(c, d, v) || v != crc) return false;
-    if (!r.member(root, root_end, "sections", a, b) || !r.member(a, b, "open-xy.control", c, d)) return false;
-    if (!r.member(c, d, "version", a, b) || !r.number(a, b, v) || v != 1) return false;
-    at = c;
-    to = d;
-    return true;
-}
 
 // Track and pattern indices in decimal: the keys of the "aux" object and of
 // each track's object in it.
@@ -221,47 +44,29 @@ bool before(const char* a, const char* b) {
 // Indices 0..15 as their keys sort, as strings.
 const u32 kKeyOrder[] = {0, 1, 10, 11, 12, 13, 14, 15, 2, 3, 4, 5, 6, 7, 8, 9};
 
-void load_kept(const char* path) {
+void load_kept() {
     sdk_control_forget();
-    bool keeping = false;
-    for (u32 i = 0; i < sdk_control_machine_count; ++i)
-        keeping = keeping || sdk_control_machines[i].load || sdk_control_machines[i].aux;
-    if (!keeping) return;  // nothing to give back: no project I/O
-    u32 bytes, crc, length = 0, at = 0, to = 0;
-    bool found = false;
-    if (kept_files::companion_path(path) && kept_files::measure(path, bytes, crc)) {
-        if (kept_files::File* file = kept_files::file_open(kept_files::companion, "rb")) {
-            length = kept_files::file_read(project_text, 1, kReadBytes + 1, file);
-            kept_files::file_close(file);
-        }
-        const Reader r = {length <= kReadBytes ? length : 0};
-        found = r.length && kept_section(r, bytes, crc, at, to);
-    }
-    const Reader r = {found ? length : 0};
-    u32 machines_at, machines_to, aux_at, aux_to;
-    const bool machines = found && r.member(at, to, "machines", machines_at, machines_to);
     for (u32 i = 0; i < sdk_control_machine_count; ++i) {
         const opxy::platform::ControlMachine& m = sdk_control_machines[i];
         if (!m.load || m.ready() != 1) continue;
-        u32 a, b, count = 0;
-        if (machines && r.member(machines_at, machines_to, m.name, a, b)) count = r.base64(a, b, m.saved_bytes);
+        u32 count = 0;
+        const auto* data = opxy::platform::companion_machine_data(m.name, count);
         opxy::platform::control_loaded(m);
-        m.load(kept, count);
+        if (data && count <= m.saved_bytes) m.load(data, count);
+        else m.load(kept, 0);
     }
     // By aux track, each pattern a machine held: base64 of the role's eight
     // controls. Which machine holds a pattern is in the project itself.
     if (sdk_aux.forget) sdk_aux.forget();
-    if (!found || !sdk_aux.restore || !r.member(at, to, "aux", aux_at, aux_to)) return;
+    if (!sdk_aux.restore) return;
     for (u32 t = 0; t < opxy::control::all_tracks; ++t) {
-        u32 a, b;
-        if (!r.member(aux_at, aux_to, kAuxKeys[t], a, b)) continue;
         for (u32 p = 0; p < kAuxPatterns; ++p) {
-            u32 e, f;
-            if (!r.member(a, b, kAuxKeys[p], e, f) || r.base64(e, f, kAuxControls * 4) != kAuxControls * 4) continue;
+            const auto* data = opxy::platform::companion_aux_data(t, p);
+            if (!data) continue;
             opxy::i32 controls[kAuxControls];
             for (u32 i = 0; i < kAuxControls; ++i)
-                controls[i] = static_cast<opxy::i32>(kept[4 * i] | kept[4 * i + 1] << 8 | kept[4 * i + 2] << 16 |
-                                                     static_cast<u32>(kept[4 * i + 3]) << 24);
+                controls[i] = static_cast<opxy::i32>(data[4 * i] | data[4 * i + 1] << 8 | data[4 * i + 2] << 16 |
+                                                     static_cast<u32>(data[4 * i + 3]) << 24);
             sdk_aux.restore(t, p, controls);
         }
     }
@@ -286,7 +91,7 @@ void forget_kept() {
 // control machine keeps, by machine ID, in the canonical form
 // (docs/projects.md): keys sorted, two-space indentation.
 extern "C" u32 sdk_control_kept_write(void* file) {
-    Stream out(static_cast<kept_files::File*>(file));
+    auto& out = *static_cast<opxy::platform::CompanionWriter*>(file);
     u32 held = 0, listed = 0;
     for (u32 t : kKeyOrder) {
         u32 patterns = 0;
@@ -323,10 +128,11 @@ extern "C" u32 sdk_control_kept_write(void* file) {
         const opxy::platform::ControlMachine& m = *next;
         if (!m.save || m.ready() != 1) continue;
         const u32 count = m.save(kept);
-        if (!count || count > m.saved_bytes) continue;
-        // One that would take the companion past what its readers take is not kept,
-        // so the rest of the companion still loads.
-        if (out.written() + length_of(m.name) + 4 * ((count + 2) / 3) + 64 > section_budget()) continue;
+        if (!count) continue;
+        if (count > m.saved_bytes) {
+            out.failed = true;
+            return 0;
+        }
         out.put(listed++ ? ",\n        \"" : held ? "      \"machines\": {\n        \""
                                                  : "    \"open-xy.control\": {\n      \"machines\": {\n        \"");
         out.put(m.name);
@@ -341,7 +147,7 @@ extern "C" u32 sdk_control_kept_write(void* file) {
 
 // From the companion's load hook, after a read that succeeded, before stock makes the
 // project pending.
-void sdk_control_kept_load(const char* path) { load_kept(path); }
+void sdk_control_kept_load(const char*) { load_kept(); }
 
 u32 sdk_project_clear(u32 a, u32 b, u32 c) {
     const bool cleared = !opxy::platform::word(kProjectLoading);

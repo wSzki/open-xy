@@ -14,6 +14,7 @@ struct SynthShift {
     u8 count;
     u8 choices[8];
     u8 defaults[8];
+    u8 priority_slot; // 9..16 for high/low/latest key selection, zero for stock priority
     const char* const* titles;
 };
 // A synth or effect. Pressing a synth encoder moves its

@@ -23,6 +23,11 @@ and installs it in `local/toolchain`, which every native command uses when
 `toolchain-1` release yourself, install it with
 `python sdk.py toolchain fetch --archive <zip>`.
 
+On Apple silicon, machines that need floating-point or 64-bit helpers
+also need the [Blackfin target archive](toolchain.md#arithmetic-helpers). Add it to the
+same installation with `python3 sdk.py toolchain fetch --target-runtime <libgcc.a>`.
+Keep using the macOS compiler and binutils.
+
 ### On Linux
 
 Linux x86_64 has no download yet; build the pinned tools with Docker instead,
@@ -110,8 +115,11 @@ Every build command takes the collection:
 A build needs at least one machine; the SDK holds none of its own.
 
 All selected machines share 2032 KiB ([memory and limits](api.md#memory-and-limits));
-`compile` shows each machine's share. To make room, list fewer machines in your
-own collection file.
+`compile` shows each machine's share. If the collection exceeds that limit,
+`compile` and `build` report the memory use and stop. Build smaller collections
+separately. A browser kit can still analyse which selections fit. Its
+`source/browser-fit.json` lists the machines omitted from the reference link.
+That analysis has no `candidate/` and cannot be installed.
 
 `python sdk.py compile --machine <folder> --out <out>` then builds the module
 alone, without stock files, and prints each machine's memory use: a quick check
@@ -125,8 +133,11 @@ older minor version.
 python sdk.py build --machine <folder> --stock-os <stock-1.2.1>/os.ldr --out <builds>/mine-001
 ```
 
-The package records its collection, so verifying or exporting it needs no
-collection options.
+The package records the collection and binds `layout.json`, the generated
+sources and the linked objects to the build. `analysis/compile-report.json`
+lists the requested and linked IDs. For each synth, `voice_capabilities`
+reports whether the compiled voice accepts note velocity and which control
+uses AUTO portamento (zero means none).
 
 SDK `build` and `compile` keep stock per-voice diagnostic profiling enabled by
 default. Pass `--profiling off` to bypass its oscillator, filter and whole-voice
@@ -243,3 +254,12 @@ fail. The sample-service fixtures
 need a host C++11 compiler (`--host-cxx`, default `g++`) on PATH. A changed
 source requires a new package, not a manually changed manifest. Public `check`
 ignores inherited fixture variables. A personal build doesn't need this step.
+
+If you moved machine or extension folders, give `verify` the old absolute
+source root and its replacement. Repeat `--source-root` for separate moves.
+The files must match the recorded sources. Do not edit the manifest. Rebuild
+older packages that lack a recorded layout hash.
+
+```sh
+python sdk.py verify --package <builds>/mine-001 --stock-os <stock-1.2.1>/os.ldr --source-root /old/instruments /new/instruments
+```

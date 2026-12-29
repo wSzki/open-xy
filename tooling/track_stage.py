@@ -46,18 +46,20 @@ def adapter_values(m, shift_row=False):
         return dict(TRACK_STAGE='')
     if shift_row:
         # Parameters 8..15, the Shift row, from the track's words 36 and 37 as a voice decodes them.
+        storage = 'static ShiftCache shift_kept[opxy::platform::track_stage::kTracks];\n'
+        reset = '    shift_kept[track] = {};\n'
         words = ('    opxy::i32 controls[2 * opxy::parameter_slots];\n'
                  '    for (unsigned i = 0; i < opxy::parameter_slots; ++i) controls[i] = parameters[i];\n'
-                 '    static opxy::i32 shift_kept[opxy::platform::track_stage::kTracks][2];\n'
                  '    shift_words(parameters, controls + opxy::parameter_slots, shift_kept[track]);\n')
         given = 'controls'
     else:
-        words, given = '', 'parameters'
+        storage, reset, words, given = '', '', '', 'parameters'
     source = TEMPLATE.read_text(encoding='utf-8')
     # The diagnostic's words: the controls at their defaults, then a Shift row's at its own.
     defaults = ', '.join(map(str, control_defaults(m.definition['parameters'])[:8] +
                              (shift_words(m.definition) or [0] * 8)))
     for key, value in (('PREFIX', m.prefix), ('NAMESPACE', m.definition['id']), ('STATE_BYTES', stage['stateBytes']),
+                       ('STAGE_SHIFT_STORAGE', storage), ('STAGE_SHIFT_RESET', reset),
                        ('STATE_ALIGNMENT', stage['stateAlignment']), ('STAGE_WORDS', words), ('STAGE_PARAMETERS', given),
                        ('STAGE_DEFAULTS', defaults), *audio_values(m).items()):
         require(('@%s@' % key) in source, 'Track stage template placeholder missing')

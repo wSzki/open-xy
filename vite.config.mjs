@@ -1,4 +1,4 @@
-import {existsSync, readFileSync, readdirSync, realpathSync} from 'node:fs';
+import {existsSync, lstatSync, readFileSync, readdirSync, realpathSync} from 'node:fs';
 import {basename, dirname, posix, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {gzipSync} from 'node:zlib';
@@ -7,6 +7,9 @@ import {openKit} from './builder/core.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const browserRoot = resolve(root, 'builder');
+const uiOutput = resolve(root, 'dist/open-xy');
+const uiMarker = '.open-xy-ui-output';
+const disposableUI = 'Open-XY disposable UI build\n';
 const renderers = ['controls.mjs', 'display.mjs', 'encoder_activity.mjs', 'engine.mjs', 'processor.mjs', 'graphics.mjs'].map(name => resolve(root, 'sdk/browser', name));
 // Data core.mjs shares with the tooling: the init preset template (tooling.adapters.default_preset).
 const sharedData = [resolve(root, 'tooling/default_preset.json')];
@@ -25,7 +28,7 @@ export function outsideCheckout(path, label) {
   const absolute = resolve(path);
   let existing = absolute;
   const suffix = [];
-  while (!existsSync(existing)) {
+  while (!lstatSync(existing, {throwIfNoEntry:false})) {
     suffix.unshift(basename(existing));
     const parent = dirname(existing);
     if (parent === existing) throw new Error(`Cannot resolve ${label}: ${path}`);
@@ -62,7 +65,7 @@ export default defineConfig(async ({command, mode}) => {
   const kitPath = configured ? resolve(root, configured) : null;
   if (mode === 'release' && !kitPath) throw new Error('OPEN_XY_KIT must identify a verified collection for a release build.');
   let kit = kitPath ? await readCollection(kitPath) : null;
-  let releaseOutput;
+  let disposable = false;
   const clientDir = resolve(root, 'node_modules/vite/dist/client');
   const allowedFs = [...renderers, ...sharedData, resolve(clientDir, 'env.mjs')];
   const paths = new Set(['/', '/index.html', '/kit.json', '/@vite/client', '/@vite/env',
@@ -78,25 +81,37 @@ export default defineConfig(async ({command, mode}) => {
       fs:{strict:true, allow:[browserRoot, ...renderers, ...sharedData, clientDir]},
     },
     preview: {host:'127.0.0.1', port:8919, strictPort:true},
-    build: {outDir:resolve(root, output || 'dist/open-xy'), emptyOutDir:!kit, target:'es2022', sourcemap:false},
+    build: {outDir:output ? resolve(root, output) : uiOutput, emptyOutDir:false, target:'es2022', sourcemap:false},
     plugins: [{
       name:'open-xy-browser-only',
-      configResolved(config) {
-        if (kit && config.command === 'build') {
-          // Use the final merged configuration so --outDir and API overrides
-          // cannot bypass the storage boundary.
-          releaseOutput = resolve(config.root, config.build.outDir);
-          outsideCheckout(releaseOutput, 'Collection-containing site output');
-          if (config.build.emptyOutDir) throw new Error('Collection builds must not empty an existing output directory.');
-        }
-      },
       buildStart() {
-        if (kit && command === 'build') {
-          const directory = outsideCheckout(releaseOutput, 'Collection-containing site output');
-          if (existsSync(directory) && readdirSync(directory).length) {
-            throw new Error('Choose a fresh, empty output directory for a collection-containing site.');
+        if (command !== 'build') return;
+        // Check the final environment, including --outDir and API overrides.
+        // Rolldown's output.dir otherwise supersedes outDir for both wiping and writing.
+        const {root:siteRoot, build} = this.environment.config;
+        if ([build.rolldownOptions.output].flat().some(item => item?.dir || item?.file)) {
+          throw new Error('Choose the site output with outDir, not a separate bundler destination.');
+        }
+        const directory = resolve(siteRoot, build.outDir);
+        disposable = !kit && !output && directory === uiOutput;
+        if (disposable) {
+          for (const folder of [dirname(uiOutput), uiOutput]) {
+            if (lstatSync(folder, {throwIfNoEntry:false})?.isSymbolicLink() || existsSync(resolve(folder,'.git'))) {
+              throw new Error('The default UI output must not follow links or contain a checkout.');
+            }
+          }
+        } else {
+          outsideCheckout(directory, kit ? 'Collection-containing site output' : 'UI site output');
+          if (build.emptyOutDir) throw new Error('External builds must not empty an existing output directory.');
+        }
+        if (existsSync(directory) && readdirSync(directory).length) {
+          const marker = resolve(directory, uiMarker);
+          if (!disposable || !lstatSync(marker, {throwIfNoEntry:false})?.isFile() ||
+              readFileSync(marker, 'utf8') !== disposableUI) {
+            throw new Error('Choose a fresh, empty output directory for the site.');
           }
         }
+        build.emptyOutDir = disposable;
       },
       transformIndexHtml: {
         order:'pre',
@@ -141,6 +156,7 @@ export default defineConfig(async ({command, mode}) => {
         } else server.config.logger.info('UI-only mode: set OPEN_XY_KIT in .env.local to use a verified machine collection.');
       },
       generateBundle() {
+        if (disposable) this.emitFile({type:'asset', fileName:uiMarker, source:disposableUI});
         this.emitFile({type:'asset', fileName:'_headers', source:[
           '/*',
           '  X-Content-Type-Options: nosniff',

@@ -283,7 +283,8 @@ test('packs refuse unknown kinds and malformed services or heap voices', async (
     ...['Bad', 'control', 'load_governor', 'release_floor', 'extension', 'drum', 'padMix', 'auxTrack', 'kitControls']
       .map(f => [m => { m.features = [f]; }, /features/]),
     [m => { m.features = 'hidePages'; }, /features/],
-    [m => { m.kind = 'sample'; m.identity = {engine:null, page:7}; m.features = ['synthShift']; }, /features/]]) {
+    [m => { m.kind = 'sample'; m.identity = {engine:null, page:7}; m.features = ['synthShift']; }, /features/],
+    [m => { m.kind = 'sample'; m.identity = {engine:null, page:7}; m.features = ['autoPortamento']; }, /features/]]) {
     const {base, pack} = await packFixture(); change(pack.machines[0]);
     await assert.rejects(importMachinePack(base, pack), error, change.toString());
   }
@@ -585,6 +586,31 @@ const KIT = '-DOPXY_KIT_CONTROLS=1', ME = '-DOPXY_MODEL_EDIT=1', CI = 'control_i
 async function variantOf(name, owner, symbol, builds, extra = {}) {
   return {...await capsuleOf(name, owner, symbol), builds, ...extra};
 }
+
+test('an auto-portamento synth pack links the carried service only when selected', async () => {
+  const {base, pack} = await packFixture(), service = 'autoPortamento';
+  pack.machines[0].features = [service];
+  await assert.rejects(importMachinePack(base, pack), /custom needs the autoPortamento service/);
+  const handlers = base.profile.patches
+    .filter(edit => edit.kind === 'hook' && (edit.service === service || edit.symbols?.[service]))
+    .map(edit => hookSymbol(edit, new Set([service])));
+  assert.ok(handlers.length > 0, 'The service redirects at least one stock site');
+  const unit = 'sdk/auto_portamento.o', hooks = 'sdk/auto_portamento_hooks.o', builds = [{defines:[]}];
+  base.variants = {build:{services:[service], defines:[], headers:[]},
+    order:['sdk/memory.o', 'sdk/startup.o', unit, hooks], shapes:{}, serviceFallbacks:{},
+    objects:[await variantOf(unit, null, 'portamento_state', builds, {service}),
+      await variantOf(hooks, null, [...new Set(handlers)], builds, {service})]};
+  const before = linkKit(await openKit(base), ['a']);
+  const imported = await importMachinePack(base, pack);
+  const plain = linkKit(imported, ['a']);
+  assert.deepEqual(plain.module, before.module);
+  const optedIn = linkKit(imported, ['a', 'custom']);
+  for (const symbol of ['portamento_state', ...handlers]) {
+    assert.ok(optedIn.globals.has(symbol));
+    assert.ok(!plain.globals.has(symbol));
+  }
+});
+
 // The kinds fixture's site with a player of its own, the fallback the kit controls' entry points
 // resolve to, and variants: its memory unit for each define set, its startup reshaped by the last
 // control touched, the track instrument's, the kit controls' and the played pad's units, an
@@ -1861,9 +1887,9 @@ test('firmware recovery rejects malformed and foreign loader layouts without pri
 
 test('the release checks the linked machines, each other machine beside the official ones, and their subsets', () => {
   const machines = [machine('a',34,82,'official'), machine('b',35,82,'official'), machine('c',36,82), machine('d',37,82)];
-  // Everything fits: the native package links all four.
+  // Everything fits: the browser fit reference links all four.
   assert.deepEqual(checkedSelections(machines), [1n, 2n, 3n, 7n, 11n, 15n]);
-  // Not all at once: the native package links the official machines.
+  // Not all at once: the browser fit reference links the official machines.
   assert.deepEqual(checkedSelections(machines, ['a', 'b']), [1n, 2n, 3n, 7n, 11n]);
   // More machines than a 32-bit mask holds, with official ones past bit 31.
   const many = Array.from({length: 40}, (_, i) => machine('m' + i, 34, 82, i === 33 || i === 39 ? 'official' : undefined));

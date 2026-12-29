@@ -2,8 +2,10 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 import shutil
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,6 +15,8 @@ from tooling.formats import sha
 from tooling.machines import SDK_VERSION, machine_at
 from tooling.preview import preview_bundle
 from test_sample_services import HOST_CXX
+
+WASM_CXX = os.environ.get('OPXY_TEST_PREVIEW_CXX', 'clang++')
 
 
 class CustomPreviewTests(unittest.TestCase):
@@ -205,6 +209,24 @@ class CustomPreviewTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             custom.build('clang++', self.source, self.root / 'large-preview')
         self.assertTrue((self.root / 'large-preview/engine.wasm').is_file())
+
+    @unittest.skipUnless(shutil.which(WASM_CXX) and shutil.which('node'), 'Clang with wasm-ld and Node are required')
+    def test_synth_wasm_exports_the_portamento_slot_only_when_declared(self):
+        path = self.source / 'definition.json'
+        definition = json.loads(path.read_text(encoding='utf-8'))
+        read_slot = '''import {readFileSync} from 'node:fs';
+const {instance} = await WebAssembly.instantiate(readFileSync(process.argv[1]));
+console.log(instance.exports.opxy_auto_portamento_slot?.());'''
+        for slot in (None, 4):
+            if slot is not None:
+                definition['resources']['autoPortamento'] = slot
+                path.write_text(json.dumps(definition), encoding='utf-8')
+            out = self.root / f'preview-{slot}'
+            with self.subTest(slot=slot), redirect_stdout(io.StringIO()):
+                custom.build(WASM_CXX, self.source, out)
+                result = subprocess.check_output(['node', '--input-type=module', '-e', read_slot, out / 'engine.wasm'],
+                                                 text=True, timeout=10)
+                self.assertEqual(result.strip(), 'undefined' if slot is None else '4')
 
     def test_custom_artwork_cannot_load_external_resources(self):
         files = custom.source_files(self.source)

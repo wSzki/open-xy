@@ -68,6 +68,8 @@ struct MachineRecord {
     const benchmark::Setting* settings;
     u32 setting_count;
     const i32* defaults;
+    // Automatic legato portamento: normal slots 1..8, Shift slots 9..16, zero if absent.
+    u32 auto_portamento;
 };
 
 // The bytes of table rows the shared tables may copy for one record, at most: a

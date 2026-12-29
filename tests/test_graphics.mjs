@@ -772,6 +772,38 @@ test('Extensions graphics defaults to original designs without firmware extensio
   await $('build').onclick();
   assert.deepEqual(manifest().settings, {graphics:'colorful'});
   assert.doesNotMatch($('download-summary').textContent, /Grayscale machine graphics/);
+  await t.test('a pending machine pack blocks the old ZIP, new builds and USB copying', async sub => {
+    const checking = Promise.withResolvers(), candidate = Promise.withResolvers();
+    const original = wizardOptions.getKit(), oldURL = $('download').href;
+    sub.mock.method(fakeCore, 'readMachinePack', bytes => bytes);
+    sub.mock.method(fakeCore, 'importMachinePack', () => { checking.resolve(); return candidate.promise; });
+    sub.mock.method(wizard, 'supportsQuickInstall', () => true);
+    let requests = 0;
+    wizard.quickInstall = () => { requests++; };
+    const importing = $('machine-pack').onchange({target:{files:[{name:'custom.zip', size:1,
+      arrayBuffer:async () => Uint8Array.of(1).buffer}]}});
+    await checking.promise;
+    try {
+      assert.equal(wizardOptions.getKit(), original);
+      assert.ok(files() === null, 'the previous build is no longer available for transfer');
+      assert.equal(wizardOptions.hasDownload(), false);
+      await assert.rejects(fetch(oldURL));
+      for (const id of ['build', 'expert-build', 'expert-run']) {
+        assert.equal($(id).disabled, true, id);
+        await $(id).onclick();
+      }
+      assert.equal(requests, 0);
+      assert.ok(files() === null, 'no build while checking the pack');
+    } finally {
+      candidate.resolve({...original, machines:[...original.machines,
+        {...original.machines[0], id:'added', name:'Added', asset:'added.svg'}]});
+      await importing;
+      delete wizard.quickInstall;
+    }
+    assert.equal($('expert-run').disabled, false);
+    assert.equal(await $('build').onclick(), true);
+    assert.equal(patchedKits.at(-1).machines.at(-1).id, 'added');
+  });
   // Visiting without editing must leave firmware free to restore its selection after reload.
   savedBrowserState.delete('open-xy-selection');
   await builder.loadCollection(currentFixture.kit);
@@ -826,6 +858,72 @@ test('Extensions graphics defaults to original designs without firmware extensio
   await wizardOptions.onFirmware({name:'Keep edited setting', size:1,
     arrayBuffer:async () => Uint8Array.of(1).buffer});
   assert.equal(Number($('extension-settings').children[0].children[1].value), -42);
+
+  await t.test('newer expert layout wins even if an earlier read finishes or fails later', async () => {
+    const layout = (id, engine) => ({format:'opxy-layout/1', profile:settingsKit.profile.id,
+      selected:[id], machines:{[id]:{engine, page:91}}});
+    for (const stale of [JSON.stringify(layout('probe', 65)), '{']) {
+      const read = Promise.withResolvers();
+      const first = $('restore').onchange({target:{files:[{size:1, arrayBuffer:() => read.promise}]}});
+      assert.equal($('expert-build').disabled, true, 'do not build an obsolete selection while reading');
+      const newest = layout('other', 66);
+      await $('expert-config').onchange({target:{files:[{size:1,
+        arrayBuffer:async () => new TextEncoder().encode(JSON.stringify(newest)).buffer}]}});
+      read.resolve(new TextEncoder().encode(stale).buffer);
+      await first;
+      assert.deepEqual(wizardOptions.getSelected(), ['other']);
+      assert.deepEqual(JSON.parse(savedBrowserState.get('open-xy-machine-numbers')).machines, newest.machines);
+      assert.equal($('status').dataset.error, 'false');
+      assert.equal($('expert-build').disabled, false);
+    }
+  });
+
+  await t.test('failed preset save, update and deletion stay temporary and do not replace the durable list', () => {
+    const save = name => { $('preset-name').value = name; $('preset-form').onsubmit({preventDefault() {}}); };
+    const key = 'open-xy-machine-presets';
+    save('Durable');
+    const stored = savedBrowserState.get(key);
+    const write = localStorage.setItem;
+    localStorage.setItem = (name, value) => {
+      if (name === key) throw new DOMException('Full', 'QuotaExceededError');
+      write(name, value);
+    };
+    try {
+      const temporary = () => {
+        assert.match($('preset-message').textContent, /temporary.*reload/i);
+        assert.equal(savedBrowserState.get(key), stored);
+      };
+      save('Volatile'); temporary();
+      const machine = $('machines').children[0].children[0].children[0];
+      machine.checked = !machine.checked; machine.onchange();
+      $('machine-presets').open = true; $('machine-presets').listeners.toggle();
+      const durable = () => $('presets-list').children[0];
+      assert.equal(durable().children[1].disabled, false);
+      durable().children[1].onclick(); temporary();
+      durable().children[2].onclick(); temporary();
+      assert.equal($('presets-list').children[0].children[0].children[0].textContent, 'Volatile');
+    } finally { localStorage.setItem = write; }
+  });
+
+  await t.test('an exported empty config restores its numbers without linking an empty build', async () => {
+    const {identities} = JSON.parse(readFileSync(new URL('../profiles/opxy-1.2.1.json', import.meta.url)));
+    const empty = {format:'opxy-layout/1', profile:settingsKit.profile.id,
+      selected:[], machines:{other:{engine:66, page:91}}};
+    await builder.loadCollection({...settingsKit, fixed:{}, profile:{...settingsKit.profile, identities}});
+    await loadOs();
+    assert.equal($('build').disabled, false);
+    fakeCore.linkKit = Core.linkKit;
+    await restoreLayout(empty);
+    assert.deepEqual(wizardOptions.getSelected(), []);
+    assert.equal($('build').disabled, true);
+    assert.equal($('expert-build').disabled, true);
+    assert.deepEqual(JSON.parse(savedBrowserState.get('open-xy-machine-numbers')).machines, empty.machines);
+    assert.deepEqual(JSON.parse(savedBrowserState.get('open-xy-selection')).selected, []);
+    $('status').textContent = 'Loading machines…';
+    await builder.loadCollection(settingsKit);
+    assert.deepEqual(wizardOptions.getSelected(), []);
+    assert.equal($('status').textContent, '');
+  });
 });
 
 test('machine graphics settings preserve selected master artwork and reject asset collisions', async () => {

@@ -295,7 +295,6 @@ class Drumline(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='drumline-page-') as folder:
             page = extensions.extension_at(page_extension(folder))
             source = extensions.generate_drumline_page(page)
-            self.assertIn('#include "' + (ROOT / 'sdk/platform/opxy-1.2.1/drumline_page.hpp').as_posix() + '"', source)
             self.assertIn('const char* const sdk_drumline_choices_0[] = {%s};' % ', '.join('"%s"' % c for c in FILTER), source)
             self.assertIn('const char* const sdk_drumline_choices_1[] = {%s};' % ', '.join('"%s"' % c for c in SRR), source)
             self.assertIn('const char* const sdk_drumline_choices_3[] = {"TRK", "0", "17", "33", "50", "67", "83", "100"};',

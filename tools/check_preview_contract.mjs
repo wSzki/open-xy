@@ -31,21 +31,38 @@ const silent = left => left.every(value => value === 0);
 render(samples);
 assert.ok(samples.every(value => value === 0), 'Inactive voices are silent');
 assert.ok(!right || silent(right), 'Inactive right channel is silent');
+const notes = Array.from({length: engine.voices.length + 2}, (_, i) => 48 + i * 2);
+const autoSlot = engine.api.opxy_drum_defaults ? undefined : engine.api.opxy_auto_portamento_slot?.();
+const increment = note => Math.round(440 * 2 ** ((note - 69) / 12) / 44100 * 0x100000000);
+const autoStart = autoSlot === undefined ? 0 : increment(notes[0]);
+const autoTarget = autoSlot === undefined ? 0 : increment(notes.at(-1));
 const peak = engine.api.opxy_output_peak_q31();
 for (let corner = 0; corner < 16; ++corner) {
   // Every slot at both extremes: the four controls, then their alternates inverted.
   // A Shift row's words follow the same pattern as the alternates.
   const controls = Array.from({length:words}, (_, i) => (corner >> (i & 3) & 1) ^ (i >> 2 & 1) ? 0x7fffffff : 0);
   engine.setParameters(controls);
-  for (let voice = 0; voice < engine.voices.length + 2; ++voice) engine.noteOn(48 + voice * 2);
-  const pitches = engine.voices.map(voice => Array.from(voice.pitch));
+  for (const note of notes) engine.noteOn(note);
+  const pitches = autoSlot === undefined ? engine.voices.map(voice => Array.from(voice.pitch)) : null;
+  const gliding = autoSlot !== undefined && controls[autoSlot - 1] !== 0;
+  if (autoSlot !== undefined) {
+    assert.equal(engine.voices.filter(voice => voice.active && !voice.releasing).length, 1, 'One gated AUTO voice');
+  }
   for (let block = 0; block < 8; ++block) {
     render(samples);
     assert.ok(samples.every(value => Number.isFinite(value)), 'Finite audition output');
     assert.ok(!right || right.every(Number.isFinite), 'Finite right-channel output');
     assert.deepEqual(Array.from(engine.parameters), controls, 'Read-only controls');
     for (const [i, voice] of engine.voices.entries()) {
-      assert.deepEqual(Array.from(voice.pitch), pitches[i], 'Read-only pitch');
+      if (pitches) assert.deepEqual(Array.from(voice.pitch), pitches[i], 'Read-only pitch');
+      else if (voice.active) {
+        if (gliding) {
+          assert.ok(voice.pitch[0] > autoStart && voice.pitch.at(-1) < autoTarget, 'AUTO is between held pitches');
+          assert.ok(voice.pitch.every((value, frame) => !frame || value >= voice.pitch[frame - 1]), 'AUTO rises toward the newest key');
+        } else {
+          assert.ok(voice.pitch.every(value => value === autoTarget), 'Zero AUTO amount snaps to the newest key');
+        }
+      }
       assert.ok(voice.output.every(value => Math.abs(value) <= peak), 'Declared output peak');
     }
     // Each position shows its own control, then its first alternate slot.
@@ -56,7 +73,7 @@ for (let corner = 0; corner < 16; ++corner) {
     assert.equal(engine.api.memory.buffer, memory);
     assert.equal(display.api.memory.buffer, displayMemory);
   }
-  for (const voice of engine.voices) engine.noteOff(voice.note);
+  for (const note of notes) engine.noteOff(note);
   const release = new Float32Array(8192);
   const releaseRight = right ? new Float32Array(release.length) : undefined;
   render(release, releaseRight);

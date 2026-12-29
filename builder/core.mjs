@@ -10,7 +10,7 @@ export const selectArtwork = Graphics.selectArtwork;
 // The init preset's authored settings, shared with tooling.adapters.default_preset
 // (write_builder inlines this same file's content for the offline export).
 import DEFAULT_PRESET_TEMPLATE from '../tooling/default_preset.json' with { type: 'json' };
-export const PROFILE_SHA256 = '2335350523fa162bb0bbe15efe0ec8c87ff68ce8395d127931acc6d30c33e299';
+export const PROFILE_SHA256 = 'b23707079c98dddbcef5f2a21c17675846ea704ca50a93deb5648b5ee56978d1';
 export function requireThat(ok, message) { if (!ok) throw new Error(message); }
 const check = requireThat;
 const utf8 = new TextEncoder();
@@ -105,8 +105,8 @@ export function readObject(bytes) {
 
 // The selections the release checks link, as BigInt bit masks over kit.machines (a
 // kit holds more machines than a 32-bit mask): every combination of Open-XY's own
-// machines, each other machine with all of those, and the machines the native package
-// links (kit.linked; all of them when they fit).
+// machines, each other machine with all of those, and the browser fit reference
+// (kit.linked; all of them when they fit).
 export const selectionBit = i => 1n << BigInt(i);
 export function checkedSelections(machines, linked = machines.map(m => m.id)) {
   const core = machines.reduce((mask, m, i) => m.origin === 'official' ? mask | selectionBit(i) : mask, 0n);
@@ -1446,16 +1446,23 @@ function drumPresetRegions(regions) {
 // The most presets a machine ships (tooling.machines.PRESET_COUNT): stock's preset browser
 // lists a folder of any length, so this only bounds a kit's and a pack's size.
 const MACHINE_PRESETS = 64;
+// Native aux labels, unlike instrument preset IDs, can contain spaces. Keep
+// the exact lower-case name on the device, including in the ZIP directory.
+const AUX_INIT = 'content/aux_presets/cv/init.json';
+function auxFolder(path) {
+  const folder = /^content\/aux_presets\/([a-z][a-z0-9_]{0,14})\/[a-z0-9][a-z0-9 _-]{0,14}\.json$/.exec(path)?.[1];
+  return folder === 'cv' && path !== AUX_INIT ? undefined : folder;
+}
 export function presetFiles(machine) {
   // An aux machine's presets: the files the kit generated (tooling.adapters.aux_preset_files).
   if (machine.catalog === '') {
     const files = {};
     for (const [path, text] of Object.entries(machine.auxPresets ?? {})) {
       // The machine's own presets, and the init of a stock role it can replace (tooling.adapters.AUX_ROLES).
-      const type = JSON.parse(text).type, folder = type === machine.id ? machine.id : ['cv'].includes(type) ? type : null;
-      check(folder !== null && new RegExp(`^content/aux_presets/${folder}/[a-z0-9][a-z0-9 _-]{0,14}\\.json$`).test(path),
+      const preset = JSON.parse(text), folder = auxFolder(path);
+      check(folder && preset?.type === folder && (folder === machine.id || AUX_ROLES.includes(folder)),
         'Invalid aux preset: ' + path);
-      files[path] = JSON.parse(text);
+      files[path] = preset;
     }
     return files;
   }
@@ -1613,13 +1620,20 @@ export async function buildAssets(kit, selection, catalog, numbers, options = {}
     if(!filter)continue;
     const data=decode64(filter.artwork);
     check(data.length<=65536 && await sha256(data)===filter.sha256, 'Master filter artwork differs');
+    check(files['content/display/'+filter.asset]===undefined, 'Display asset collision: '+filter.asset);
     files['content/display/'+filter.asset]=data;
     owners['content/display/'+filter.asset]='Extension '+id;
   }
   for (const machine of machines)
     for (const [path, preset] of Object.entries(presetFiles(machine))) {
-      files[path] = utf8.encode(JSON.stringify(preset, null, 2) + '\n');
-      owners[path] ??= 'Machine ' + machine.id;
+      const data = utf8.encode(JSON.stringify(preset, null, 2) + '\n');
+      if (files[path] !== undefined) {
+        // Several aux machines may supply the same stock role's init.
+        check(path === AUX_INIT && equal(files[path], data), 'Preset collision: ' + path);
+        continue;
+      }
+      files[path] = data;
+      owners[path] = 'Machine ' + machine.id;
     }
   // The device lists at most 64 aux presets, every aux machine's and the roles' inits together
   // (tooling.adapters.AUX_PRESETS).
@@ -1753,7 +1767,7 @@ const AUX_ROLES = ['cv'];
 // The features each kind may declare (tooling.native.service_users less its kind): never a
 // capability, an extension's or another kind's.
 const PACK_FEATURES = {synth:['trackControl', 'auxTrack', 'hidePages', 'synthShift', 'trackStage', 'audioTransport',
-  'deviceIdentity'], drum:['hidePages', 'padMix', 'playedPad', 'kitControls', 'ampEnvelope', 'deviceIdentity'],
+  'deviceIdentity', 'autoPortamento'], drum:['hidePages', 'padMix', 'playedPad', 'kitControls', 'ampEnvelope', 'deviceIdentity'],
   sample:['deviceIdentity'], effect:['audioTransport', 'deviceIdentity'], player:['trackInstrument', 'deviceIdentity']};
 // A drum kit's preview (tooling.browser_kit.kit_preview): its models (2..64, tooling.definitions)
 // and their groups, as the builder's audition and snapshots read them.
@@ -1775,16 +1789,15 @@ function packKitPreview(kit, features) {
 function packAuxPresets(m) {
   const files = m.auxPresets;
   if (!(files && typeof files === 'object' && !Array.isArray(files) && Object.keys(files).length <= 64)) return false;
-  return Object.hasOwn(files, 'content/aux_presets/cv/init.json') && Object.entries(files).every(([path, text]) => {
+  return Object.hasOwn(files, AUX_INIT) && Object.entries(files).every(([path, text]) => {
     if (typeof text !== 'string' || text.length >= 2048) return false;  // aux_tracks.cpp kPresetBytes
     let preset = null;
     try { preset = JSON.parse(text); } catch { return false; }
     if (!(preset && typeof preset === 'object' && !Array.isArray(preset))) return false;
     const role = preset.type === 'cv';
     return Object.keys(preset).sort().join() === (role ? 'platform,type,version' : 'params,platform,type,version') &&
-      preset.platform === 'OP-XY' && preset.version === 1 && (role ? path === 'content/aux_presets/cv/init.json' :
-        preset.type === m.id && path.startsWith(`content/aux_presets/${m.id}/`) &&
-        /^[a-z0-9][a-z0-9 _-]{0,14}\.json$/.test(path.slice(`content/aux_presets/${m.id}/`.length)) &&
+      preset.platform === 'OP-XY' && preset.version === 1 && (role ? path === AUX_INIT :
+        preset.type === m.id && auxFolder(path) === m.id &&
         Array.isArray(preset.params) && preset.params.length === 8 &&
         preset.params.every(n => Number.isInteger(n) && n >= 0 && n <= 32767));
   });
@@ -1892,7 +1905,8 @@ const VARIANT_DEFINES = ['-DOPXY_KIT_CONTROLS=1', '-DOPXY_MODEL_EDIT=1'];
 const NO_VARIANTS = {services:[], defines:[], headers:[]};
 // What a site kit's variants may add besides those defines (tooling.native.VARIANT_SERVICES and
 // HEADER_SHAPES): services whose units they carry, and headers that reshape their units.
-const VARIANT_SERVICES = ['amp_envelope', 'kit_controls', 'played_pad', 'track_instrument'], VARIANT_HEADERS = ['control_interaction'];
+const VARIANT_SERVICES = {amp_envelope:'drums', autoPortamento:null, kit_controls:'drums', played_pad:'drums',
+  track_instrument:'players'}, VARIANT_HEADERS = ['control_interaction'];
 // What a site's SDK objects must have been built with for pack machines (tooling.machine_pack.variant_build):
 // a native build of the site's collection with them links exactly what the site then links.
 // `site` is its kit's build record (tooling.native.shared_build), `carried` what the site's variants
@@ -1929,7 +1943,7 @@ function validVariants(kit) {
   if (!(plain(v) && Object.keys(v).sort().join() === 'build,objects,order,serviceFallbacks,shapes' && site !== undefined &&
     plain(v.build) && Object.keys(v.build).sort().join() === 'defines,headers,services' &&
     ['services', 'defines', 'headers'].every(key => names(v.build[key]) && v.build[key].every(x => !site[key].includes(x))) &&
-    v.build.services.every(x => VARIANT_SERVICES.includes(x) && Object.hasOwn(kit.profile.services ?? {}, x)) &&
+    v.build.services.every(x => Object.hasOwn(VARIANT_SERVICES, x) && Object.hasOwn(kit.profile.services ?? {}, x)) &&
     v.build.defines.every(x => VARIANT_DEFINES.includes(x)) && v.build.headers.every(x => VARIANT_HEADERS.includes(x)) &&
     // Each service they add comes with a unit of its own.
     v.build.services.every(x => v.objects?.some?.(o => o?.service === x)) &&
@@ -2071,16 +2085,17 @@ export async function importMachinePack(base, pack) {
     ({kind:m.kind, services:[...activeServices(base.profile, [m])], defines:m.build?.defines ?? [], headers:m.build?.headers ?? []})));
   if (chosen.refused) {
     const [index, what, name] = chosen.refused, id = pack.machines[index].id;
+    const dependency = what === 'service' ? VARIANT_SERVICES[name] :
+      what === 'define' && VARIANT_DEFINES.includes(name) ? 'drums' : undefined;
+    const canCarry = dependency === null || base.build.services.includes(dependency) ||
+      what === 'header' && VARIANT_HEADERS.includes(name);
     throw new Error(`${id} needs ` + {service:`the ${name} service, which this site does not link`,
       define:`SDK objects built with ${name}, which this site's are not`,
       header:`SDK objects built for opxy/${name}.hpp, which this site's are not`}[what] +
       '. It can extend only a site whose collection already uses that' +
       // A kit exported before kits carried variants: exported again, it carries a header's, and a
-      // service's or define's when the site links the service it goes with (tooling.native
-      // carried_variants: players for the track instrument, drums for the drum-kit items).
-      (base.variants === undefined && (VARIANT_HEADERS.includes(name) ||
-        (VARIANT_SERVICES.includes(name) || VARIANT_DEFINES.includes(name)) &&
-        base.build.services.includes(name === 'track_instrument' ? 'players' : 'drums'))
+      // service's or define's when the site links its dependency or it needs none.
+      (base.variants === undefined && canCarry
         ? ", or whose kit carries it built in: export the site's kit again." : '.'));
   }
   // The site's kit as a native build of its collection with these machines exports it.
@@ -2174,9 +2189,21 @@ export async function importMachinePack(base, pack) {
 
 // Stored ZIP: no dependencies or compression worker, deterministic metadata.
 export function zipFiles(files) {
-  const locals = [], central = []; let offset = 0;
+  const locals = [], central = [], paths = new Map(); let offset = 0;
   for (const [name, bytes] of Object.entries(files)) {
-    check(/^[a-zA-Z0-9_./-]+$/.test(name) && !name.includes('..') && !name.startsWith('/'), 'Invalid bundle path');
+    const parts = name.split('/');
+    check(name.length <= 65535 && (name.toLowerCase().startsWith('content/aux_presets/') ? auxFolder(name) :
+      parts.every(part => part.length <= 254 && /^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/.test(part))), 'Invalid bundle path');
+    // FAT aliases case, and a file cannot double as another file's folder.
+    let prefix = '';
+    for (const [i, part] of parts.entries()) {
+      prefix += part;
+      const key = prefix.toLowerCase(), folder = i < parts.length - 1;
+      if (folder) prefix += '/';
+      check((key !== 'os.ldr' || prefix === key) && (i !== 0 || !key.endsWith('.tfw')) &&
+        (!paths.has(key) || paths.get(key) === prefix), 'Conflicting bundle path: ' + name);
+      paths.set(key, prefix);
+    }
     const path = utf8.encode(name), crc = crc32(bytes), local = new Uint8Array(30 + path.length), d = view(local);
     d.setUint32(0, 0x04034b50, true); d.setUint16(4, 20, true); d.setUint16(12, 33, true);
     d.setUint32(14, crc, true); d.setUint32(18, bytes.length, true); d.setUint32(22, bytes.length, true);

@@ -1,7 +1,9 @@
 """Extension folders, the claim and action registry, event sites, the extension catalog
 and build provenance. Extensions live in their own repositories; the SDK's probe
 extension (tests/fixtures/extension_probe) stands in for one here."""
+from contextlib import redirect_stderr
 import copy
+import io
 import json
 from pathlib import Path
 import re
@@ -9,7 +11,7 @@ import shutil
 import tempfile
 import unittest
 from unittest import mock
-from tooling import catalog, extensions, native
+from tooling import browser_kit, catalog, extensions, native
 from tooling.machines import read_collection
 from tooling.pipeline import ROOT, config, document
 
@@ -145,6 +147,95 @@ class Extensions(unittest.TestCase):
         self.assertFalse(any(step.startswith('extension:') for _, _, step in native.plan([])))
         self.assertFalse(any(name.startswith('extension:') for name in native.provenance([])))
         self.assertNotIn('extensions', native.active_services(config(), native.service_users([])))
+
+
+class OutputProtection(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.machine = ROOT / 'tests/fixtures/machines/probesynth'
+        self.extension = self.root / 'external' / 'probe'
+        shutil.copytree(PROBE, self.extension)
+        self.alias = self.root / 'alias'
+        self.alias.symlink_to(self.extension, target_is_directory=True)
+        self.collection = self.root / 'selection' / 'collection.json'
+        self.collection.parent.mkdir()
+        self.collection.write_text(json.dumps(dict(schema=1, machines=[dict(path=str(self.machine))],
+                                                    extensions=[dict(path='../alias')])))
+
+    def refuse(self, command, out, *selection):
+        # A path conflict must fail before reading private firmware or invoking tools.
+        tools = self.root / 'tools'
+        args = ['--out', out, '--overwrite', '--compiler', tools, '--toolchain', tools / 'bin', *selection]
+        if command != 'compile':
+            args += ['--stock-os', self.root / 'stock' / 'os.ldr']
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            if command == 'kit':
+                with self.assertRaises(SystemExit) as failure:
+                    browser_kit.main(['--personal', *map(str, args)])
+                self.assertEqual(failure.exception.code, 1)
+            else:
+                self.assertEqual(native.main(list(map(str, args)), command), 1)
+        self.assertIn('Output overlaps an input', errors.getvalue())
+
+    def test_selected_extension_is_never_an_output(self):
+        for selection in (('--machine', self.machine, '--extension', self.extension),
+                          ('--collection', self.collection)):
+            for command in ('compile', 'build', 'kit'):
+                for out in (self.extension, self.extension.parent, self.extension / 'out',
+                            self.alias, self.alias / 'out'):
+                    with self.subTest(selection=selection[0], command=command, out=out):
+                        self.refuse(command, out, *selection)
+                        self.assertEqual((self.extension / 'extension.cpp').read_bytes(),
+                                         (PROBE / 'extension.cpp').read_bytes())
+                        self.assertFalse((self.extension / 'out').exists())
+
+    def test_collection_keeps_the_link_as_well_as_its_target(self):
+        old = self.root / 'old'
+        old.mkdir()
+        link = old / 'extensions'
+        link.symlink_to(self.extension.parent, target_is_directory=True)
+        self.collection.write_text(json.dumps(dict(schema=1, machines=[dict(path=str(self.machine))],
+                                                    extensions=[dict(path='../old/extensions/probe')])))
+        for command in ('compile', 'build', 'kit'):
+            with self.subTest(command=command):
+                self.refuse(command, old, '--collection', self.collection)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual((link / 'probe/extension.cpp').read_bytes(), (PROBE / 'extension.cpp').read_bytes())
+
+    def test_linked_source_outside_the_extension_is_not_wiped(self):
+        old = self.root / 'old'
+        old.mkdir()
+        source = self.extension / 'extension.cpp'
+        source.rename(old / 'implementation.cpp')
+        source.symlink_to(old / 'implementation.cpp')
+        for command in ('compile', 'build', 'kit'):
+            with self.subTest(command=command):
+                self.refuse(command, old, '--collection', self.collection)
+                self.assertEqual(source.read_bytes(), (PROBE / 'extension.cpp').read_bytes())
+
+    def test_selection_files_stock_and_tools_are_inputs_too(self):
+        layout = self.root / 'previous' / 'layout.json'
+        layout.parent.mkdir()
+        layout.write_text(json.dumps(native.layout_document({})))
+        link = self.root / 'layout-link'
+        link.symlink_to(layout)
+        for command in ('compile', 'build', 'kit'):
+            extra = () if command == 'kit' else ('--layout', link)
+            folders = [self.collection.parent, self.root / 'tools']
+            if command != 'kit':
+                folders.append(layout.parent)
+            if command != 'compile':
+                folders.append(self.root / 'stock')
+            for folder in folders:
+                with self.subTest(command=command, folder=folder):
+                    folder.mkdir(exist_ok=True)
+                    sentinel = folder / 'keep'
+                    sentinel.write_bytes(b'original')
+                    self.refuse(command, folder, '--collection', self.collection, *extra)
+                    self.assertEqual(sentinel.read_bytes(), b'original')
 
 
 class ExtensionCatalog(unittest.TestCase):

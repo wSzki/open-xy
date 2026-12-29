@@ -484,7 +484,13 @@ int main() {
 
     @unittest.skipUnless(HOST_CXX, 'No working host C++ compiler')
     def test_shift_layer_turns_flag_and_clicks(self):
-        (self.root / 'players_under_test.cpp').write_bytes((PLATFORM / 'players.cpp').read_bytes())
+        # Translate the stock table address like the stock calls. The bridge still computes
+        # the 32-bit slot offset and checks the object's vtable itself.
+        players = (PLATFORM / 'players.cpp').read_text(encoding='utf-8')
+        address = 'kPlayers + 4 * track'
+        self.assertEqual(players.count(address), 1)
+        (self.root / 'players_under_test.cpp').write_text(
+            players.replace(address, f'stock_address({address})'), encoding='utf-8')
         (self.root / 'keyboard_octaves.hpp').write_text('''#pragma once
 #include <opxy/types.hpp>
 extern opxy::u32 fake_track;
@@ -518,8 +524,6 @@ namespace registry { struct StockString { char text[16]; u32 length,capacity; };
                         str(ROOT/'tests/fixtures/player_shift.cpp'), '-o', str(binary)],
                        check=True, capture_output=True, timeout=120, **flags)
         result = subprocess.run([str(binary)], capture_output=True, timeout=30, **flags)
-        if result.returncode == 77:
-            self.skipTest(result.stdout.decode(errors='replace').strip())
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
 
 # stock.hpp's track engine getter, which the host doubles of registration.hpp repeat word for
@@ -751,7 +755,8 @@ template<class F> F* stock(u32 a) { return reinterpret_cast<F*>(const_cast<void*
             self.assertEqual(built.returncode, 0, built.stderr.decode(errors='replace'))
             objects.append(str(obj))
         binary = self.root / ('instrument.exe' if os.name == 'nt' else 'instrument')
-        subprocess.run([HOST_CXX, *objects, '-o', str(binary)], check=True, capture_output=True, timeout=120, **flags)
+        linked = subprocess.run([HOST_CXX, *objects, '-o', str(binary)], capture_output=True, timeout=120, **flags)
+        self.assertEqual(linked.returncode, 0, linked.stderr.decode(errors='replace'))
         result = subprocess.run([str(binary)], capture_output=True, timeout=30, **flags)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
 
