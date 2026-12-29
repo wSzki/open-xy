@@ -1,5 +1,10 @@
 # SDK changelog
 
+## Unreleased
+
+- Built-in synths can assign automatic portamento to a regular or Shift control
+  and use a Shift enum to choose high, low or last-note priority in Mono and Legato.
+
 ## 0.9.2 beta
 
 - Show a machine in grayscale on the device where its grayscale design has its own display code
