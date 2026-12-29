@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- Synths can receive strike velocity before each note starts in the browser
-  and in statically linked firmware. See the [synth callbacks](docs/machines/synth.md).
+- SDK 2.1 adds an optional [synth `note` callback](docs/machines/synth.md#lifecycle)
+  for strike velocity in browser previews and statically linked synths.
+  The OS 1.2.1 mapping has emulator evidence only, not hardware confirmation.
 
 ## 0.9.2 beta
 
